@@ -1,0 +1,40 @@
+# pxfd — PuXian Files Download
+
+用 [PuXian（普贤）](https://px.dzty.club/) 编写的多协议/多源下载器，对标并现代化老牌工具 **aria2**：保留其"多连接分段 + 断点续传 + RPC 可控"的优点，补上其短板（现代 HTTP 协议、易用性），产物为**静态零依赖单二进制**。
+
+> 规划与分析见 [`docs/`](docs/)：
+> - [`docs/aria2-defects-and-pxfd-design.md`](docs/aria2-defects-and-pxfd-design.md) — aria2 缺陷与设计分析
+> - [`docs/mvp-spec.md`](docs/mvp-spec.md) — MVP 规格（CLI / 配置 / RPC / HLS-DASH 决策）
+
+## 状态
+
+迭代开发中（分里程碑推进）：
+
+- [x] **M0** API 侦察（PuXian HTTP 客户端 / 文件 IO / 并发 / JSON）
+- [x] **M1** 走通骨架：`pxfd get <URL>` 单连接下载 + 安全文件名
+- [ ] M2 多连接分段（spawn）+ 动态再分割 + per-host 策略
+- [ ] M3 续传控制文件 + 校验
+- [ ] M4 `key=value` 配置（文件 / 环境变量 / CLI 三层）
+- [ ] M5 RPC（JSON-RPC over HTTP）
+- [ ] M6 WebSocket 通知
+- [ ] M7+ HLS 点播等
+
+## 构建与运行
+
+```bash
+# 需要 PuXian 工具链（px build）
+px build src/main.px            # 产物：src/build/main（静态 ELF）
+src/build/main version
+src/build/main get https://example.com/file.zip -d ./downloads
+```
+
+## 目录
+
+```
+src/main.px     # 入口 + 子命令（随里程碑拆分到 cli/ engine/ transport/ rpc/ …）
+docs/           # 分析 + MVP 规格
+```
+
+## 许可
+
+独立实现（不复制 aria2(GPLv2) / XDM(GPLv3) 源码）；许可证待定（倾向宽松许可）。

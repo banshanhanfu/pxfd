@@ -1,0 +1,6 @@
+# PuXian 构建产物
+build/
+*/build/
+**/build/
+*.o
+*.c.stderr

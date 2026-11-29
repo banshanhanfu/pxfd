@@ -1,0 +1,192 @@
+# ============================================================
+# pxfd —— PuXian Files Download
+# 入口：子命令分发（M1：get / version / help）
+# 运行形态：px build 静态二进制（并发后续用 spawn，仅编译轨）
+# ============================================================
+
+# ---- 小工具 ----
+def pfd_find(s, sub):
+    var n = len(s)
+    var m = len(sub)
+    if m == 0:
+        return 0
+    var i = 0
+    while i + m <= n:
+        if s[i:i + m] == sub:
+            return i
+        i += 1
+    return -1
+
+def pfd_is_ws(c):
+    var o = bytes_get(bytes(c), 0)
+    return o == 32 or o == 9 or o == 10 or o == 13
+
+def pfd_trim(s):
+    var a = 0
+    var b = len(s) - 1
+    while a <= b and pfd_is_ws(s[a]):
+        a += 1
+    while b >= a and pfd_is_ws(s[b]):
+        b -= 1
+    if a > b:
+        return ""
+    return s[a:b + 1]
+
+# URL → 文件名建议（去 query/fragment，取最后一个 '/' 之后）
+def pfd_basename_url(url):
+    var s = url
+    var i = pfd_find(s, "#")
+    if i >= 0:
+        s = s[0:i]
+    i = pfd_find(s, "?")
+    if i >= 0:
+        s = s[0:i]
+    var j = len(s) - 1
+    var slash = -1
+    while j >= 0:
+        if s[j] == "/":
+            slash = j
+            j = -1
+        j -= 1
+    if slash >= 0:
+        return s[slash + 1:len(s)]
+    return s
+
+# 大小写无关取头
+def pfd_header_get(headers, name):
+    if type(headers) != "dict":
+        return ""
+    var want = to_lower(name)
+    for k in headers.keys():
+        if to_lower(str(k)) == want:
+            return str(headers[k])
+    return ""
+
+# Content-Disposition 里提取 filename=
+def pfd_cd_filename(cd):
+    var low = to_lower(cd)
+    var i = pfd_find(low, "filename=")
+    if i < 0:
+        return ""
+    var v = cd[i + 9:len(cd)]
+    v = pfd_trim(v)
+    if len(v) > 0 and v[0] == "\"":
+        var e = pfd_find(v[1:len(v)], "\"")
+        if e >= 0:
+            v = v[1:1 + e]
+    else:
+        var semi = pfd_find(v, ";")
+        if semi >= 0:
+            v = v[0:semi]
+    return pfd_trim(v)
+
+# 安全文件名：只留 basename，替换危险字符，禁止空/./..
+def pfd_sanitize(name):
+    var n = str(name)
+    var slash = -1
+    var j = len(n) - 1
+    while j >= 0:
+        if n[j] == "/" or n[j] == "\\":
+            slash = j
+            j = -1
+        j -= 1
+    if slash >= 0:
+        n = n[slash + 1:len(n)]
+    var out = ""
+    var i = 0
+    while i < len(n):
+        var c = n[i]
+        var o = bytes_get(bytes(c), 0)
+        var bad = o < 32
+        if c == "/" or c == "\\" or c == ":" or c == "*":
+            bad = true
+        if c == "?" or c == "\"" or c == "<" or c == ">" or c == "|":
+            bad = true
+        if bad:
+            out = out + "_"
+        else:
+            out = out + c
+        i += 1
+    out = pfd_trim(out)
+    if out == "" or out == "." or out == "..":
+        out = "download"
+    return out
+
+def pfd_join(dir, name):
+    if dir == "" or dir == ".":
+        return name
+    if dir[len(dir) - 1] == "/":
+        return dir + name
+    return dir + "/" + name
+
+def pfd_usage():
+    print("pxfd 0.1.0 (PuXian Files Download)")
+    print("用法: pxfd <子命令> [参数]")
+    print("  pxfd get <URL> [-o 文件名] [-d 目录]   下载到文件")
+    print("  pxfd version                            版本")
+    print("  pxfd help                               帮助")
+
+# ---- M1：单连接下载 ----
+def pfd_cmd_get(url, out, dir):
+    if url == "":
+        print("error: 缺少 URL")
+        exit(1)
+    print("GET " + url)
+    var r = http_request(url, "GET")
+    var st = int(r["status"])
+    if st < 200 or st >= 300:
+        print("error: HTTP " + str(st))
+        exit(1)
+    var body = r["body"]
+    var name = out
+    if name == "":
+        var cd = pfd_header_get(r["headers"], "Content-Disposition")
+        if cd != "":
+            name = pfd_cd_filename(cd)
+        if name == "":
+            name = pfd_basename_url(url)
+    name = pfd_sanitize(name)
+    var path = pfd_join(dir, name)
+    write_bytes(path, body)
+    print("saved " + path + " (" + str(file_size(path)) + " bytes)")
+
+# ---- 入口 ----
+def main():
+    var a = args()
+    if len(a) < 2:
+        pfd_usage()
+        exit(0)
+    var sub = a[1]
+    if sub == "version" or sub == "--version" or sub == "-v":
+        print("pxfd 0.1.0 (PuXian Files Download)")
+        exit(0)
+    if sub == "help" or sub == "--help" or sub == "-h":
+        pfd_usage()
+        exit(0)
+    if sub == "get":
+        var url = ""
+        var out = ""
+        var dir = "."
+        var i = 2
+        while i < len(a):
+            var t = a[i]
+            if t == "-o" or t == "--out":
+                i += 1
+                if i < len(a):
+                    out = a[i]
+            elif t == "-d" or t == "--dir":
+                i += 1
+                if i < len(a):
+                    dir = a[i]
+            elif starts_with(t, "-"):
+                print("warn: 忽略未知选项 " + t)
+            else:
+                if url == "":
+                    url = t
+            i += 1
+        pfd_cmd_get(url, out, dir)
+        exit(0)
+    print("unknown subcommand: " + sub)
+    pfd_usage()
+    exit(1)
+
