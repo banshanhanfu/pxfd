@@ -12,7 +12,8 @@
 
 - [x] **M0** API 侦察（PuXian HTTP 客户端 / 文件 IO / 并发 / JSON）
 - [x] **M1** 走通骨架：`pxfd get <URL>` 单连接下载 + 安全文件名
-- [ ] M2 多连接分段（spawn）+ 动态再分割 + per-host 策略
+- [x] M2 多连接分段（spawn）+ 探测/回退单连接（动态再分割与 per-host 见下）
+- [ ] M2b 动态再分割 + per-host 连接策略 + Retry-After
 - [ ] M3 续传控制文件 + 校验
 - [ ] M4 `key=value` 配置（文件 / 环境变量 / CLI 三层）
 - [ ] M5 RPC（JSON-RPC over HTTP）

@@ -1,7 +1,7 @@
 # ============================================================
 # pxfd —— PuXian Files Download
-# 入口：子命令分发（M1：get / version / help）
-# 运行形态：px build 静态二进制（并发后续用 spawn，仅编译轨）
+# 入口：子命令分发（M1 get/version/help；M2 多连接分段）
+# 运行形态：px build 静态二进制（spawn 并发仅编译轨）
 # ============================================================
 
 # ---- 小工具 ----
@@ -31,6 +31,21 @@ def pfd_trim(s):
     if a > b:
         return ""
     return s[a:b + 1]
+
+def pfd_min(a, b):
+    if a < b:
+        return a
+    return b
+
+def pfd_parse_size(s):
+    var t = to_lower(pfd_trim(str(s)))
+    if ends_with(t, "k"):
+        return int(t[0:len(t) - 1]) * 1024
+    if ends_with(t, "m"):
+        return int(t[0:len(t) - 1]) * 1024 * 1024
+    if ends_with(t, "g"):
+        return int(t[0:len(t) - 1]) * 1024 * 1024 * 1024
+    return int(t)
 
 # URL → 文件名建议（去 query/fragment，取最后一个 '/' 之后）
 def pfd_basename_url(url):
@@ -119,36 +134,133 @@ def pfd_join(dir, name):
         return dir + name
     return dir + "/" + name
 
-def pfd_usage():
-    print("pxfd 0.1.0 (PuXian Files Download)")
-    print("用法: pxfd <子命令> [参数]")
-    print("  pxfd get <URL> [-o 文件名] [-d 目录]   下载到文件")
-    print("  pxfd version                            版本")
-    print("  pxfd help                               帮助")
+# ---- M2：Range 探测（Content-Range 取总大小）----
+def pfd_cr_total(cr):
+    var i = pfd_find(cr, "/")
+    if i < 0:
+        return -1
+    var t = pfd_trim(cr[i + 1:len(cr)])
+    if t == "*" or len(t) == 0:
+        return -1
+    return int(t)
 
-# ---- M1：单连接下载 ----
-def pfd_cmd_get(url, out, dir):
+def pfd_probe(url):
+    var out = {"ok": false, "ranges": false, "size": -1, "status": 0}
+    var r = http_request(url, "GET", null, {"Range": "bytes=0-0"})
+    var st = int(r["status"])
+    out["status"] = st
+    if st == 206:
+        out["ok"] = true
+        out["ranges"] = true
+        out["size"] = pfd_cr_total(pfd_header_get(r["headers"], "Content-Range"))
+    elif st == 200:
+        out["ok"] = true
+        out["ranges"] = false
+        var cl = pfd_header_get(r["headers"], "Content-Length")
+        if cl != "":
+            out["size"] = int(cl)
+    return out
+
+# 单个分片 worker：Range 取 → 校验长度 → write_at 偏移写
+def pfd_seg_worker(url, path, start, end, idx, state):
+    var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
+    var r = http_request(url, "GET", null, hh)
+    var st = int(r["status"])
+    if st != 206 and st != 200:
+        state.set("s" + str(idx), "err:http " + str(st))
+        return
+    var body = r["body"]
+    var want = end - start + 1
+    var got = bytes_len(bytes(body))
+    if got != want:
+        state.set("s" + str(idx), "err:len " + str(got) + "/" + str(want))
+        return
+    write_at(path, start, body)
+    state.set("s" + str(idx), "ok")
+
+# 分段下载：返回 "" 表示成功，否则错误串
+def pfd_segmented(url, path, size, conns, out):
+    write_bytes(path, "")
+    truncate_file(path, size)
+    var chunk = (size + conns - 1) // conns
+    var state = {}
+    var n = 0
+    var i = 0
+    while i < conns:
+        var start = i * chunk
+        if start >= size:
+            i = conns
+        else:
+            var end = start + chunk - 1
+            if end >= size:
+                end = size - 1
+            state.set("s" + str(i), "wait")
+            spawn pfd_seg_worker(url, path, start, end, i, state)
+            n += 1
+            i += 1
+    while true:
+        var okn = 0
+        var err = ""
+        var j = 0
+        while j < conns:
+            var key = "s" + str(j)
+            if state.has(key):
+                var v = str(state[key])
+                if v == "ok":
+                    okn += 1
+                elif starts_with(v, "err"):
+                    err = v
+                    j = conns
+            j += 1
+        if err != "":
+            out.set("err", err)
+            return err
+        if okn >= n:
+            return ""
+        sleep(5)
+    return ""
+
+# ---- 下载主流程（探测 → 分段/单连接）----
+def pfd_cmd_get(url, out_path, dir, conns, min_split):
     if url == "":
         print("error: 缺少 URL")
         exit(1)
-    print("GET " + url)
-    var r = http_request(url, "GET")
-    var st = int(r["status"])
-    if st < 200 or st >= 300:
-        print("error: HTTP " + str(st))
-        exit(1)
-    var body = r["body"]
-    var name = out
+    var name = out_path
     if name == "":
-        var cd = pfd_header_get(r["headers"], "Content-Disposition")
-        if cd != "":
-            name = pfd_cd_filename(cd)
-        if name == "":
-            name = pfd_basename_url(url)
+        name = pfd_basename_url(url)
     name = pfd_sanitize(name)
     var path = pfd_join(dir, name)
-    write_bytes(path, body)
-    print("saved " + path + " (" + str(file_size(path)) + " bytes)")
+    print("GET " + url)
+    var p = pfd_probe(url)
+    if not p["ok"]:
+        print("error: HTTP " + str(p["status"]))
+        exit(1)
+    var size = int(p["size"])
+    if p["ranges"] and conns > 1 and size > 0 and size >= min_split:
+        print("segmented: " + str(conns) + " conns, size=" + str(size))
+        var so = {}
+        var e = pfd_segmented(url, path, size, conns, so)
+        if e != "":
+            print("error: segment " + e)
+            exit(1)
+        if int(file_size(path)) != size:
+            print("error: size mismatch " + str(file_size(path)) + "/" + str(size))
+            exit(1)
+        print("saved " + path + " (" + str(file_size(path)) + " bytes, " + str(conns) + " conns)")
+    else:
+        var r = http_request(url, "GET")
+        var st = int(r["status"])
+        if st < 200 or st >= 300:
+            print("error: HTTP " + str(st))
+            exit(1)
+        write_bytes(path, r["body"])
+        print("saved " + path + " (" + str(file_size(path)) + " bytes, single)")
+
+def pfd_usage():
+    print("pxfd 0.1.0 (PuXian Files Download)")
+    print("用法: pxfd <子命令> [参数]")
+    print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段(如 1M)]")
+    print("  pxfd version / pxfd help")
 
 # ---- 入口 ----
 def main():
@@ -167,6 +279,8 @@ def main():
         var url = ""
         var out = ""
         var dir = "."
+        var conns = 8
+        var min_split = 1048576
         var i = 2
         while i < len(a):
             var t = a[i]
@@ -178,15 +292,22 @@ def main():
                 i += 1
                 if i < len(a):
                     dir = a[i]
+            elif t == "-x" or t == "--max-connection-per-server":
+                i += 1
+                if i < len(a):
+                    conns = int(a[i])
+            elif t == "-k" or t == "--min-split-size":
+                i += 1
+                if i < len(a):
+                    min_split = pfd_parse_size(a[i])
             elif starts_with(t, "-"):
                 print("warn: 忽略未知选项 " + t)
             else:
                 if url == "":
                     url = t
             i += 1
-        pfd_cmd_get(url, out, dir)
+        pfd_cmd_get(url, out, dir, conns, min_split)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()
     exit(1)
-
