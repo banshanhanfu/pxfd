@@ -15,7 +15,7 @@
 - [x] M2 多连接分段（spawn）+ 探测/回退单连接（动态再分割与 per-host 见下）
 - [ ] M2b 动态再分割 + per-host 连接策略 + Retry-After
 - [x] M3 断点续传控制文件(.pxfd) + 校验(sha256/md5/sha1)
-- [ ] M4 `key=value` 配置（文件 / 环境变量 / CLI 三层）
+- [x] M4 `key=value` 配置（CLI > 环境变量 PXFD_* > 文件 > 默认）+ examples/pxfd.conf
 - [ ] M5 RPC（JSON-RPC over HTTP）
 - [ ] M6 WebSocket 通知
 - [ ] M7+ HLS 点播等

@@ -1,6 +1,6 @@
 # ============================================================
 # pxfd —— PuXian Files Download
-# 入口：子命令分发（M1 get/version/help；M2 多连接分段；M3 续传+校验）
+# 入口：子命令分发（M1 get/version/help；M2 分段；M3 续传+校验；M4 配置）
 # 运行形态：px build 静态二进制（spawn 并发仅编译轨）
 # ============================================================
 
@@ -32,11 +32,6 @@ def pfd_trim(s):
         return ""
     return s[a:b + 1]
 
-def pfd_min(a, b):
-    if a < b:
-        return a
-    return b
-
 def pfd_parse_size(s):
     var t = to_lower(pfd_trim(str(s)))
     if ends_with(t, "k"):
@@ -67,7 +62,6 @@ def pfd_count_ones(s):
         i += 1
     return c
 
-# URL → 文件名建议
 def pfd_basename_url(url):
     var s = url
     var i = pfd_find(s, "#")
@@ -87,7 +81,6 @@ def pfd_basename_url(url):
         return s[slash + 1:len(s)]
     return s
 
-# 大小写无关取头
 def pfd_header_get(headers, name):
     if type(headers) != "dict":
         return ""
@@ -97,7 +90,6 @@ def pfd_header_get(headers, name):
             return str(headers[k])
     return ""
 
-# Content-Disposition 里提取 filename=
 def pfd_cd_filename(cd):
     var low = to_lower(cd)
     var i = pfd_find(low, "filename=")
@@ -115,7 +107,6 @@ def pfd_cd_filename(cd):
             v = v[0:semi]
     return pfd_trim(v)
 
-# 安全文件名
 def pfd_sanitize(name):
     var n = str(name)
     var slash = -1
@@ -189,7 +180,6 @@ def pfd_save_ctrl(ctrl, url, size, etag, chunk, n, done):
     write_file(ctrl, json_stringify(d))
 
 def pfd_load_ctrl(ctrl, url, size, chunk, n, etag):
-    # 返回 {ok:bool, done:str}
     var r = {"ok": false, "done": ""}
     if not exists(ctrl):
         return r
@@ -237,7 +227,6 @@ def pfd_seg_worker(url, path, start, end, idx, state):
     write_at(path, start, body)
     state.set("s" + str(idx), "ok")
 
-# ---- 分段下载（含续传）----
 def pfd_segmented(url, path, size, conns, etag, out):
     var chunk = (size + conns - 1) // conns
     var n = (size + chunk - 1) // chunk
@@ -257,7 +246,6 @@ def pfd_segmented(url, path, size, conns, etag, out):
             done = done + "0"
             k += 1
         pfd_save_ctrl(ctrl, url, size, etag, chunk, n, done)
-    # 启动缺失分片
     var state = {}
     var launched = 0
     var i = 0
@@ -361,18 +349,105 @@ def pfd_cmd_get(url, out_path, dir, conns, min_split, ck_algo, ck_hex):
     if not pfd_verify(path, ck_algo, ck_hex):
         exit(1)
 
+# ================= M4：配置（key=value，三层优先级）=================
+def pfd_env(name):
+    var v = env(name)
+    if type(v) != "string":
+        return ""
+    return str(v)
+
+def pfd_upper_underscore(key):
+    var out = ""
+    var i = 0
+    while i < len(key):
+        var c = key[i]
+        if c == "-" or c == ".":
+            out = out + "_"
+        else:
+            out = out + to_upper(c)
+        i += 1
+    return out
+
+# 生效值：env PXFD_<KEY> > 配置文件 cfg[key] > 默认
+def pfd_eff(cfg, key, defv):
+    var e = pfd_env("PXFD_" + pfd_upper_underscore(key))
+    if e != "":
+        return e
+    if cfg.has(key):
+        return str(cfg[key])
+    return defv
+
+def pfd_load_config_file(path):
+    var cfg = {}
+    if path == "" or not exists(path):
+        return cfg
+    var lines = split(read_file(path), "\n")
+    for ln in lines:
+        var line = pfd_trim(ln)
+        if line == "":
+            continue
+        if starts_with(line, "#") or starts_with(line, ";"):
+            continue
+        var i = pfd_find(line, "=")
+        if i < 0:
+            continue
+        var k = pfd_trim(line[0:i])
+        var v = pfd_trim(line[i + 1:len(line)])
+        if len(v) >= 2:
+            var q = v[0]
+            if (q == "\"" or q == "'") and v[len(v) - 1] == q:
+                v = v[1:len(v) - 1]
+        cfg.set(k, v)
+    return cfg
+
+def pfd_config_path(explicit):
+    if explicit != "":
+        return explicit
+    var xdg = pfd_env("XDG_CONFIG_HOME")
+    if xdg != "":
+        if exists(xdg + "/pxfd/pxfd.conf"):
+            return xdg + "/pxfd/pxfd.conf"
+    var home = pfd_env("HOME")
+    if home != "":
+        if exists(home + "/.config/pxfd/pxfd.conf"):
+            return home + "/.config/pxfd/pxfd.conf"
+    if exists("./pxfd.conf"):
+        return "./pxfd.conf"
+    return ""
+
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
-    print("用法: pxfd <子命令> [参数]")
+    print("用法: pxfd [-c 配置文件] <子命令> [参数]")
     print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段] [--checksum algo:hex]")
     print("  pxfd version / pxfd help")
+    print("配置: key=value（默认 ~/.config/pxfd/pxfd.conf 或 ./pxfd.conf）；env 形如 PXFD_DIR")
 
 def main():
     var a = args()
+    var conf = ""
+    # 预扫描 -c/--config 并从参数剔除
+    var av = []
+    var i = 0
+    while i < len(a):
+        var t = a[i]
+        if t == "-c" or t == "--config":
+            if i + 1 < len(a):
+                conf = a[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif starts_with(t, "--config="):
+            conf = t[9:len(t)]
+            i += 1
+        else:
+            av.append(t)
+            i += 1
+    a = av
     if len(a) < 2:
         pfd_usage()
         exit(0)
     var sub = a[1]
+    var cfg = pfd_load_config_file(pfd_config_path(conf))
     if sub == "version" or sub == "--version" or sub == "-v":
         print("pxfd 0.1.0 (PuXian Files Download)")
         exit(0)
@@ -382,10 +457,10 @@ def main():
     if sub == "get":
         var url = ""
         var out = ""
-        var dir = "."
-        var conns = 8
-        var min_split = 1048576
-        var ck = ""
+        var dir = pfd_eff(cfg, "dir", ".")
+        var conns = int(pfd_eff(cfg, "max-connection-per-server", pfd_eff(cfg, "split", "8")))
+        var min_split = pfd_parse_size(pfd_eff(cfg, "min-split-size", "1M"))
+        var ck = pfd_eff(cfg, "checksum", "")
         var i = 2
         while i < len(a):
             var t = a[i]
