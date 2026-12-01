@@ -1212,12 +1212,144 @@ def pfd_cmd_dash(url, out, dir):
     write_bytes(path, acc)
     print("saved " + path + " (" + str(bytes_len(acc)) + " bytes)")
 
+
+# ================= M9：Metalink（多源择优 + 校验）=================
+def pfd_try_download(url, path, conns, min_split):
+    var p = pfd_probe(url)
+    if not p["ok"]:
+        return false
+    var size = int(p["size"])
+    var etag = str(p["etag"])
+    if p["ranges"] and conns > 1 and size > 0 and size >= min_split:
+        var so = {}
+        var e = pfd_segmented(url, path, size, conns, etag, so)
+        if e != "":
+            return false
+        if int(file_size(path)) != size:
+            return false
+        return true
+    var r = http_request(url, "GET")
+    var st = int(r["status"])
+    if st < 200 or st >= 300:
+        return false
+    write_bytes(path, r["body"])
+    return true
+
+def pfd_metalink_urls(f):
+    var out = []
+    var cs = f["children"]
+    var i = 0
+    while i < len(cs):
+        if str(cs[i]["name"]) == "url":
+            var pr = int(pfd_attr(cs[i]["attrs"], "priority", "999"))
+            out.append({"p": pr, "u": pfd_trim(str(cs[i]["text"]))})
+        i += 1
+    var res = []
+    while len(out) > 0:
+        var mi = 0
+        var j = 1
+        while j < len(out):
+            if out[j]["p"] < out[mi]["p"]:
+                mi = j
+            j += 1
+        res.append(out[mi]["u"])
+        var no = []
+        var k = 0
+        while k < len(out):
+            if k != mi:
+                no.append(out[k])
+            k += 1
+        out = no
+    return res
+
+def pfd_metalink_info(f):
+    var name = "file"
+    if type(f["attrs"]) == "dict" and f["attrs"].has("name"):
+        name = str(f["attrs"]["name"])
+    var algo = ""
+    var hashv = ""
+    var cs = f["children"]
+    var i = 0
+    while i < len(cs):
+        var nm = str(cs[i]["name"])
+        if nm == "hash":
+            var ta = to_lower(pfd_attr(cs[i]["attrs"], "type", ""))
+            if algo == "" and (ta == "sha-256" or ta == "sha256"):
+                algo = "sha256"
+                hashv = pfd_trim(str(cs[i]["text"]))
+        i += 1
+    return {"name": name, "algo": algo, "hash": hashv}
+
+def pfd_cmd_metalink(mlarg, dir):
+    if mlarg == "":
+        print("error: 缺少 metalink 路径/URL")
+        exit(1)
+    var text = ""
+    var base = ""
+    if starts_with(mlarg, "http://") or starts_with(mlarg, "https://"):
+        var mr = http_request(mlarg, "GET")
+        if int(mr["status"]) != 200:
+            print("error: 取 metalink HTTP " + str(mr["status"]))
+            exit(1)
+        text = str(mr["body"])
+        base = mlarg
+    elif exists(mlarg):
+        text = read_file(mlarg)
+    else:
+        print("error: 无法读取 metalink: " + mlarg)
+        exit(1)
+    var doc = xml_parse(text)
+    var files = []
+    var cs = doc["children"]
+    var i = 0
+    while i < len(cs):
+        if str(cs[i]["name"]) == "file":
+            files.append(cs[i])
+        i += 1
+    if len(files) == 0:
+        print("error: metalink 无 file")
+        exit(1)
+    var okc = 0
+    var fi = 0
+    while fi < len(files):
+        var info = pfd_metalink_info(files[fi])
+        var name = pfd_sanitize(str(info["name"]))
+        var path = pfd_join(dir, name)
+        var urls = pfd_metalink_urls(files[fi])
+        var done = false
+        var ui = 0
+        while ui < len(urls):
+            var u = str(urls[ui])
+            var full = u
+            if base != "":
+                full = pfd_url_resolve(base, u)
+            print("try " + full)
+            if pfd_try_download(full, path, 8, 1048576):
+                if str(info["algo"]) == "sha256" and str(info["hash"]) != "":
+                    if to_lower(sha256(read_file(path))) == to_lower(str(info["hash"])):
+                        done = true
+                        ui = len(urls)
+                    else:
+                        print("hash mismatch, next mirror")
+                else:
+                    done = true
+                    ui = len(urls)
+            ui += 1
+        if done:
+            okc += 1
+            print("OK " + path)
+        else:
+            print("FAIL " + name)
+        fi += 1
+    print("metalink done: " + str(okc) + "/" + str(len(files)))
+
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
     print("用法: pxfd [-c 配置文件] <子命令> [参数]")
     print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段] [--checksum algo:hex]")
     print("  pxfd hls <m3u8> [-o 文件名] [-d 目录]    HLS 点播下载")
     print("  pxfd dash <mpd> [-o 文件名] [-d 目录]      DASH 点播下载")
+    print("  pxfd metalink <file.meta4|URL> [-d 目录]   多源下载")
     print("  pxfd version / pxfd help")
     print("配置: key=value（默认 ~/.config/pxfd/pxfd.conf 或 ./pxfd.conf）；env 形如 PXFD_DIR")
 
@@ -1378,6 +1510,24 @@ def main():
                     url = t4
             i4 += 1
         pfd_cmd_dash(url, out, dir)
+        exit(0)
+    if sub == "metalink":
+        var ml = ""
+        var mdir = pfd_eff(cfg, "dir", ".")
+        var i5 = 2
+        while i5 < len(a):
+            var t5 = a[i5]
+            if t5 == "-d" or t5 == "--dir":
+                i5 += 1
+                if i5 < len(a):
+                    mdir = a[i5]
+            elif starts_with(t5, "-"):
+                print("warn: 忽略未知选项 " + t5)
+            else:
+                if ml == "":
+                    ml = t5
+            i5 += 1
+        pfd_cmd_metalink(ml, mdir)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()

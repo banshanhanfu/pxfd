@@ -20,7 +20,8 @@
 - [x] M6 WebSocket 通知（独立 opt-in 端口 `--rpc-ws-port`，aria2.onDownload*）
 - [x] M7 HLS 点播（master 变体选择 + 相对 URL 解析 + 分片拼接 + **AES-128 解密**；整体入内存，MVP）
 - [x] M8 DASH 点播（SegmentTemplate `$Number$`/`$RepresentationID$`、最高带宽 Representation、init+分片拼接）
-- [ ] Metalink / FTP-SFTP / BitTorrent
+- [x] M9 Metalink（xml_parse 解析 mirrors+sha-256，按 priority 多源择优，失败自动换源）
+- [ ] FTP / SFTP / BitTorrent
 
 ## 构建与运行
 
@@ -31,6 +32,7 @@ src/build/main version
 src/build/main get https://example.com/file.zip -d ./downloads
 src/build/main hls https://example.com/index.m3u8 -o video.ts
 src/build/main dash https://example.com/stream.mpd -o video.mp4
+src/build/main metalink ./app.meta4 -d ./downloads
 # RPC 守护进程（AriaNg 可连）：
 src/build/main serve --rpc-listen 127.0.0.1:6800 --rpc-secret CHANGE_ME [--rpc-ws-port 6801]
 ```
