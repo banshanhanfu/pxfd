@@ -804,10 +804,142 @@ def pfd_serve(port, host, secret, wport):
         print("pxfd WebSocket notifications on ws://0.0.0.0:" + str(wport) + "/")
     http_serve(port, pfd_rpc_handler, {"host": host})
 
+
+# ================= M7：HLS 点播（未加密 MVP）=================
+def pfd_url_origin(u):
+    var i = pfd_find(u, "://")
+    if i < 0:
+        return ""
+    var j = i + 3
+    var k = pfd_find(u[j:len(u)], "/")
+    if k < 0:
+        return u
+    return u[0:j + k]
+
+def pfd_url_dir(u):
+    var nofr = u
+    var q = pfd_find(nofr, "?")
+    if q >= 0:
+        nofr = nofr[0:q]
+    var j = len(nofr) - 1
+    var s = -1
+    while j >= 0:
+        if nofr[j] == "/":
+            s = j
+            j = -1
+        j -= 1
+    if s < 0:
+        return u
+    return nofr[0:s + 1]
+
+def pfd_url_resolve(base, ref):
+    if starts_with(ref, "http://") or starts_with(ref, "https://"):
+        return ref
+    if starts_with(ref, "/"):
+        return pfd_url_origin(base) + ref
+    return pfd_url_dir(base) + ref
+
+def pfd_hls_master(base, text):
+    var lines = split(text, "\n")
+    var best = ""
+    var bestbw = -1
+    var i = 0
+    while i < len(lines):
+        var l = pfd_trim(lines[i])
+        if starts_with(l, "#EXT-X-STREAM-INF"):
+            var bw = -1
+            var bi = pfd_find(l, "BANDWIDTH=")
+            if bi >= 0:
+                var rest = l[bi + 10:len(l)]
+                var e = 0
+                while e < len(rest) and contains("0123456789", rest[e]):
+                    e += 1
+                if e > 0:
+                    bw = int(rest[0:e])
+            var j = i + 1
+            while j < len(lines):
+                var nxt = pfd_trim(lines[j])
+                if nxt != "" and not starts_with(nxt, "#"):
+                    if bw > bestbw:
+                        bestbw = bw
+                        best = nxt
+                    j = len(lines)
+                j += 1
+        i += 1
+    return pfd_url_resolve(base, best)
+
+def pfd_hls_segs(base, text):
+    var out = []
+    var lines = split(text, "\n")
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if l == "":
+            continue
+        if starts_with(l, "#"):
+            continue
+        out.append(pfd_url_resolve(base, l))
+    return out
+
+def pfd_cmd_hls(url, out, dir):
+    if url == "":
+        print("error: 缺少 URL")
+        exit(1)
+    print("HLS " + url)
+    var r = http_request(url, "GET")
+    if int(r["status"]) != 200:
+        print("error: HTTP " + str(r["status"]))
+        exit(1)
+    var text = str(r["body"])
+    var media_url = url
+    if pfd_find(text, "#EXT-X-STREAM-INF") >= 0:
+        media_url = pfd_hls_master(url, text)
+        if media_url == "":
+            print("error: master 无可用变体")
+            exit(1)
+        print("variant: " + media_url)
+        var r2 = http_request(media_url, "GET")
+        if int(r2["status"]) != 200:
+            print("error: variant HTTP " + str(r2["status"]))
+            exit(1)
+        text = str(r2["body"])
+    if pfd_find(text, "#EXT-X-KEY") >= 0:
+        print("error: 加密 HLS（#EXT-X-KEY）暂不支持（MVP）")
+        exit(1)
+    var segs = pfd_hls_segs(media_url, text)
+    if len(segs) == 0:
+        print("error: 未找到分片")
+        exit(1)
+    var name = out
+    if name == "":
+        var bn = pfd_basename_url(url)
+        var dot = pfd_find(bn, ".m3u8")
+        if dot >= 0:
+            bn = bn[0:dot]
+        if bn == "":
+            bn = "hls"
+        name = bn + ".ts"
+    name = pfd_sanitize(name)
+    var path = pfd_join(dir, name)
+    write_bytes(path, "")
+    var off = 0
+    var i = 0
+    while i < len(segs):
+        var sr = http_request(segs[i], "GET")
+        var st = int(sr["status"])
+        if st != 200 and st != 206:
+            print("error: 分片 " + str(i) + " HTTP " + str(st))
+            exit(1)
+        var b = sr["body"]
+        write_at(path, off, b)
+        off = off + bytes_len(bytes(b))
+        i += 1
+    print("saved " + path + " (" + str(len(segs)) + " segs, " + str(off) + " bytes)")
+
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
     print("用法: pxfd [-c 配置文件] <子命令> [参数]")
     print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段] [--checksum algo:hex]")
+    print("  pxfd hls <m3u8> [-o 文件名] [-d 目录]    HLS 点播下载")
     print("  pxfd version / pxfd help")
     print("配置: key=value（默认 ~/.config/pxfd/pxfd.conf 或 ./pxfd.conf）；env 形如 PXFD_DIR")
 
@@ -922,6 +1054,29 @@ def main():
             print("error: 绑定非回环地址必须设置 rpc-secret（安全默认）")
             exit(1)
         pfd_serve(port, host, rs, wport)
+        exit(0)
+    if sub == "hls":
+        var url = ""
+        var out = ""
+        var dir = pfd_eff(cfg, "dir", ".")
+        var i3 = 2
+        while i3 < len(a):
+            var t3 = a[i3]
+            if t3 == "-o" or t3 == "--out":
+                i3 += 1
+                if i3 < len(a):
+                    out = a[i3]
+            elif t3 == "-d" or t3 == "--dir":
+                i3 += 1
+                if i3 < len(a):
+                    dir = a[i3]
+            elif starts_with(t3, "-"):
+                print("warn: 忽略未知选项 " + t3)
+            else:
+                if url == "":
+                    url = t3
+            i3 += 1
+        pfd_cmd_hls(url, out, dir)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()
