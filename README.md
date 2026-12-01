@@ -18,8 +18,8 @@
 - [x] M4 `key=value` 配置（CLI > 环境变量 PXFD_* > 文件 > 默认）+ examples/pxfd.conf
 - [x] M5 `serve` + JSON-RPC over HTTP `/jsonrpc`（aria2 兼容方法子集 + token + 异步任务/进度）
 - [x] M6 WebSocket 通知（独立 opt-in 端口 `--rpc-ws-port`，aria2.onDownload*）
-- [x] M7 HLS 点播（master 变体选择 + 相对 URL 解析 + 分片顺序拼接；未加密）
-- [ ] HLS 加密(AES-128) / DASH / Metalink / FTP-SFTP / BitTorrent
+- [x] M7 HLS 点播（master 变体选择 + 相对 URL 解析 + 分片拼接 + **AES-128 解密**；整体入内存，MVP）
+- [ ] DASH / Metalink / FTP-SFTP / BitTorrent
 
 ## 构建与运行
 

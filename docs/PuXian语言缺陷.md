@@ -14,4 +14,6 @@
 
 | PX-007 | 能力缺口 | `http_serve` 无法在**同一端口**做 WebSocket 升级（handler 只拿到 req、拿不到 fd/upgrade）；`ws_serve` 是**独立端口**且绑 `INADDR_ANY`（无 host 选项） | ws 只能另起端口 | 与 aria2「同端口 `/jsonrpc` WS」不兼容；pxfd 用独立 **opt-in** WS 端口 `--rpc-ws-port`（默认关）规避 AND 避免外露 | 建议 http_serve 支持 WS upgrade 钩子，或 ws_serve 支持 host/loopback 绑定 |
 
+| PX-008 | 易踩 | `write_at(path, 偏移, content)` 的 `content` 只吃 **str**；传 **bytes** 时不报错但写入内容/长度不对（二进制偏移写踩坑） | 用 bytes 作 content 做偏移写 → 产物内容错 | HLS 分片解密后偏移写踩坑 | 二进制分段落盘改用「累积 bytes + `write_bytes` 一次性写」，或让 write_at 支持 bytes |
+
 > 备注（非缺陷，workaround 要点）：`bytes_len(bytes(s))` 取字节数（`len(s)` 是字符数，二进制要用 bytes）；`write_at(path, offset, content)` 支持偏移写、文件不存在自动创建；`http_request` 返回体二进制安全（`bytes(body)` 保真）；整数整除用 `//`。

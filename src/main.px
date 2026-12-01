@@ -880,6 +880,63 @@ def pfd_hls_segs(base, text):
         out.append(pfd_url_resolve(base, l))
     return out
 
+def pfd_hex_to_bytes(h):
+    var out = bytes("")
+    var i = 0
+    while i + 1 < len(h):
+        var hi = hex_to_int(h[i:i + 1])
+        var lo = hex_to_int(h[i + 1:i + 2])
+        if hi == null:
+            return out
+        if lo == null:
+            return out
+        out = bytes_concat(out, int_to_bytes(int(hi) * 16 + int(lo), 1))
+        i += 2
+    return out
+
+def pfd_iv_from_seq(seq):
+    var arr = []
+    var x = seq
+    var k = 0
+    while k < 16:
+        arr.append(x % 256)
+        x = x // 256
+        k += 1
+    var out = bytes("")
+    var j = 15
+    while j >= 0:
+        out = bytes_concat(out, int_to_bytes(arr[j], 1))
+        j -= 1
+    return out
+
+def pfd_hls_key(text):
+    var res = {"method": "NONE", "uri": "", "iv": ""}
+    var lines = split(text, "\n")
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if starts_with(l, "#EXT-X-KEY"):
+            if pfd_find(l, "METHOD=NONE") >= 0:
+                res["method"] = "NONE"
+                return res
+            var mi = pfd_find(l, "METHOD=")
+            if mi >= 0:
+                var me = mi + 7
+                while me < len(l) and l[me] != ",":
+                    me += 1
+                res["method"] = pfd_trim(l[mi + 7:me])
+            var ui = pfd_find(l, "URI=\"")
+            if ui >= 0:
+                var ue = pfd_find(l[ui + 5:len(l)], "\"")
+                if ue >= 0:
+                    res["uri"] = l[ui + 5:ui + 5 + ue]
+            var vi = pfd_find(l, "IV=0x")
+            if vi >= 0:
+                var ve = vi + 5
+                while ve < len(l) and l[ve] != ",":
+                    ve += 1
+                res["iv"] = l[vi + 5:ve]
+    return res
+
 def pfd_cmd_hls(url, out, dir):
     if url == "":
         print("error: 缺少 URL")
@@ -902,8 +959,21 @@ def pfd_cmd_hls(url, out, dir):
             print("error: variant HTTP " + str(r2["status"]))
             exit(1)
         text = str(r2["body"])
-    if pfd_find(text, "#EXT-X-KEY") >= 0:
-        print("error: 加密 HLS（#EXT-X-KEY）暂不支持（MVP）")
+    var k = pfd_hls_key(text)
+    var usekey = false
+    var keybytes = bytes("")
+    var ivhex = str(k["iv"])
+    var km = str(k["method"])
+    if km == "AES-128":
+        var kurl = pfd_url_resolve(media_url, str(k["uri"]))
+        var kr = http_request(kurl, "GET")
+        if int(kr["status"]) != 200:
+            print("error: 取密钥失败 HTTP " + str(kr["status"]))
+            exit(1)
+        keybytes = bytes(kr["body"])
+        usekey = true
+    elif km != "NONE":
+        print("error: 不支持的加密方式 " + km)
         exit(1)
     var segs = pfd_hls_segs(media_url, text)
     if len(segs) == 0:
@@ -920,8 +990,7 @@ def pfd_cmd_hls(url, out, dir):
         name = bn + ".ts"
     name = pfd_sanitize(name)
     var path = pfd_join(dir, name)
-    write_bytes(path, "")
-    var off = 0
+    var acc = bytes("")
     var i = 0
     while i < len(segs):
         var sr = http_request(segs[i], "GET")
@@ -930,10 +999,22 @@ def pfd_cmd_hls(url, out, dir):
             print("error: 分片 " + str(i) + " HTTP " + str(st))
             exit(1)
         var b = sr["body"]
-        write_at(path, off, b)
-        off = off + bytes_len(bytes(b))
+        if usekey:
+            var ivb = bytes("")
+            if ivhex != "":
+                ivb = pfd_hex_to_bytes(ivhex)
+            else:
+                ivb = pfd_iv_from_seq(i)
+            var dec = aes_decrypt_bytes(bytes(b), keybytes, ivb)
+            if type(dec) != "bytes":
+                print("error: 分片 " + str(i) + " 解密失败")
+                exit(1)
+            acc = bytes_concat(acc, dec)
+        else:
+            acc = bytes_concat(acc, bytes(b))
         i += 1
-    print("saved " + path + " (" + str(len(segs)) + " segs, " + str(off) + " bytes)")
+    write_bytes(path, acc)
+    print("saved " + path + " (" + str(len(segs)) + " segs, " + str(bytes_len(acc)) + " bytes)")
 
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
