@@ -16,7 +16,7 @@
 - [ ] M2b 动态再分割 + per-host 连接策略 + Retry-After
 - [x] M3 断点续传控制文件(.pxfd) + 校验(sha256/md5/sha1)
 - [x] M4 `key=value` 配置（CLI > 环境变量 PXFD_* > 文件 > 默认）+ examples/pxfd.conf
-- [ ] M5 RPC（JSON-RPC over HTTP）
+- [x] M5 `serve` + JSON-RPC over HTTP `/jsonrpc`（aria2 兼容方法子集 + token + 异步任务/进度）
 - [ ] M6 WebSocket 通知
 - [ ] M7+ HLS 点播等
 
@@ -27,6 +27,8 @@
 px build src/main.px            # 产物：src/build/main（静态 ELF）
 src/build/main version
 src/build/main get https://example.com/file.zip -d ./downloads
+# RPC 守护进程（AriaNg 可连）：
+src/build/main serve --rpc-listen 127.0.0.1:6800 --rpc-secret CHANGE_ME
 ```
 
 ## 目录
