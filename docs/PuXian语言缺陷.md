@@ -1,6 +1,6 @@
 # PuXian 语言缺陷 / 易踩点（pxfd 开发实录）
 
-> 记录开发 pxfd 过程中遇到的 **PuXian（普贤）语言/运行时层** 的问题。基线：**px 0.2.451 / aarch64 / C 轨**，2026-11-30 起随开发累积。
+> 记录开发 pxfd 过程中遇到的 **PuXian（普贤）语言/运行时层** 的问题。基线：**px 0.2.456 / aarch64 / C 轨**（2026-12-01 升级；早期条目实测于 0.2.451）。
 > 约定：只记「语言/运行时/内建」层面的缺陷或反直觉点；pxfd 自身 bug 不放这里。
 
 | 编号 | 级别 | 现象 | 复现/要点 | 影响 | 建议 |
@@ -10,6 +10,6 @@
 | PX-003 | 语法限制 | **不支持单行 `if cond: stmt`**（必须换行 + 缩进块） | `if x: y = 1` → 词法/语法错误 | 写惯 C/Python 易中招 | 一律块形式；可在文档显著位置提示 |
 | PX-004 | 缺口 | **无内置 `index_of`**（`strings` stdlib 里有，但不是默认可见的内建）；找子串需自写扫描或 `contains` | — | 需手写 `find` 工具函数 | 考虑把 `index_of/last_index_of` 提升为内建，或在快速参考里澄清其为 stdlib |
 | PX-005 | 能力缺口 | **`http_get_stream(url, handler)` 不接受自定义请求头/Range**，无法做"带 Range 的流式分段下载" | 只能整段 `http_request` 拉到内存 | 大文件分段时**每分片整段缓冲**、内存偏高 | 建议 `http_request`/`http_get_stream` 支持流式响应体（回调或返回流句柄），以便边收边落盘/限定缓冲 |
-| PX-006 | 发行缺口 | aarch64 **缺 QUIC/H3 预置库**（ngtcp2 + openssl-quictls），VM 轨 `pxc_vm/pxvm` 仅 x86_64 | 见 pxfd 早期调研 | aarch64 暂用 H1/H2 | （已安排官方处理，后续 H3 即插） |
+| PX-006 | 发行缺口 | aarch64 仍**缺 QUIC/H3 预置库**（ngtcp2 + openssl-quictls）；注：`pxvm`(.pxe 宿主) 已自 **0.2.456** 起随 aarch64 包提供 | 0.2.456 包内 `bootstrap/pxvm` 为 aarch64 静态件、可用；`libngtcp2/libssl.a` 仍无 | aarch64 暂用 H1/H2 | H3 待官方补 QUIC 预置库即插 |
 
 > 备注（非缺陷，workaround 要点）：`bytes_len(bytes(s))` 取字节数（`len(s)` 是字符数，二进制要用 bytes）；`write_at(path, offset, content)` 支持偏移写、文件不存在自动创建；`http_request` 返回体二进制安全（`bytes(body)` 保真）；整数整除用 `//`。
