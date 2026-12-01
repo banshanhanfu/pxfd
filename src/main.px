@@ -1016,11 +1016,208 @@ def pfd_cmd_hls(url, out, dir):
     write_bytes(path, acc)
     print("saved " + path + " (" + str(len(segs)) + " segs, " + str(bytes_len(acc)) + " bytes)")
 
+
+# ================= M8：DASH 点播（SegmentTemplate $Number$ MVP）=================
+def pfd_is_digit(c):
+    return contains("0123456789", c)
+
+def pfd_xml_child(node, nm):
+    if type(node) != "dict" or not node.has("children"):
+        return {}
+    var cs = node["children"]
+    var i = 0
+    while i < len(cs):
+        if str(cs[i]["name"]) == nm:
+            return cs[i]
+        i += 1
+    return {}
+
+def pfd_attr(attrs, key, defv):
+    if type(attrs) != "dict" or not attrs.has(key):
+        return defv
+    return str(attrs[key])
+
+def pfd_iso_sec(s):
+    var t = str(s)
+    var total = 0.0
+    var num = ""
+    var i = 0
+    while i < len(t):
+        var c = t[i]
+        if pfd_is_digit(c) or c == ".":
+            num = num + c
+        else:
+            if num != "":
+                var v = float(num)
+                num = ""
+                if c == "D":
+                    total = total + v * 86400.0
+                elif c == "H":
+                    total = total + v * 3600.0
+                elif c == "M":
+                    total = total + v * 60.0
+                elif c == "S":
+                    total = total + v
+        i += 1
+    return total
+
+def pfd_dash_num(tmpl, n):
+    var t = str(tmpl)
+    var pi = pfd_find(t, "$Number%0")
+    if pi >= 0:
+        var j = pi + 9
+        var w = ""
+        while j < len(t) and pfd_is_digit(t[j]):
+            w = w + t[j]
+            j += 1
+        var width = int(w)
+        var ns = str(n)
+        while len(ns) < width:
+            ns = "0" + ns
+        var end = pfd_find(t[j:len(t)], "$")
+        var after = ""
+        if end >= 0:
+            after = t[j + end + 1:len(t)]
+        return t[0:pi] + ns + after
+    return replace(t, "$Number$", str(n))
+
+def pfd_seg_attrs(period, adapt, rep):
+    var st = pfd_xml_child(rep, "SegmentTemplate")
+    if len(st) > 0:
+        return st["attrs"]
+    st = pfd_xml_child(adapt, "SegmentTemplate")
+    if len(st) > 0:
+        return st["attrs"]
+    st = pfd_xml_child(period, "SegmentTemplate")
+    if len(st) > 0:
+        return st["attrs"]
+    return {}
+
+def pfd_cmd_dash(url, out, dir):
+    if url == "":
+        print("error: 缺少 URL")
+        exit(1)
+    print("DASH " + url)
+    var r = http_request(url, "GET")
+    if int(r["status"]) != 200:
+        print("error: HTTP " + str(r["status"]))
+        exit(1)
+    var mpd = xml_parse(str(r["body"]))
+    if type(mpd) != "dict" or str(mpd["name"]) != "MPD":
+        print("error: 非 MPD")
+        exit(1)
+    var period = pfd_xml_child(mpd, "Period")
+    if len(period) == 0:
+        print("error: 无 Period")
+        exit(1)
+    var dur_sec = pfd_iso_sec(pfd_attr(mpd["attrs"], "mediaPresentationDuration", ""))
+    if dur_sec <= 0.0:
+        dur_sec = pfd_iso_sec(pfd_attr(period["attrs"], "duration", ""))
+    # 选 AdaptationSet（优先 video）
+    var adaptations = []
+    var pcs = period["children"]
+    var ai = 0
+    while ai < len(pcs):
+        if str(pcs[ai]["name"]) == "AdaptationSet":
+            adaptations.append(pcs[ai])
+        ai += 1
+    if len(adaptations) == 0:
+        print("error: 无 AdaptationSet")
+        exit(1)
+    var adapt = adaptations[0]
+    var k = 0
+    while k < len(adaptations):
+        var aa = adaptations[k]["attrs"]
+        var mt = pfd_attr(aa, "mimeType", pfd_attr(aa, "contentType", ""))
+        if starts_with(mt, "video"):
+            adapt = adaptations[k]
+            k = len(adaptations)
+        k += 1
+    # 选最高带宽 Representation
+    var reps = []
+    var acs = adapt["children"]
+    var ri = 0
+    while ri < len(acs):
+        if str(acs[ri]["name"]) == "Representation":
+            reps.append(acs[ri])
+        ri += 1
+    if len(reps) == 0:
+        print("error: 无 Representation")
+        exit(1)
+    var rep = reps[0]
+    var bestbw = -1
+    var bi = 0
+    while bi < len(reps):
+        var bw = int(pfd_attr(reps[bi]["attrs"], "bandwidth", "0"))
+        if bw > bestbw:
+            bestbw = bw
+            rep = reps[bi]
+        bi += 1
+    var repid = pfd_attr(rep["attrs"], "id", "")
+    var sa = pfd_seg_attrs(period, adapt, rep)
+    var media = pfd_attr(sa, "media", "")
+    var init = pfd_attr(sa, "initialization", "")
+    var timescale = int(pfd_attr(sa, "timescale", "1"))
+    var segdur = int(pfd_attr(sa, "duration", "0"))
+    var startnum = int(pfd_attr(sa, "startNumber", "1"))
+    if media == "":
+        print("error: 无 SegmentTemplate@media（MVP 仅支持 SegmentTemplate$Number$）")
+        exit(1)
+    if segdur <= 0 or dur_sec <= 0.0:
+        var emsg = "error: 无法推算分片数（缺 duration/mediaPresentationDuration）"
+        print(emsg)
+        exit(1)
+    var xcount = dur_sec * float(timescale) / float(segdur)
+    var nseg = int(xcount)
+    if float(nseg) < xcount:
+        nseg = nseg + 1
+    if nseg < 1:
+        nseg = 1
+    print("rep=" + repid + " segs=" + str(nseg))
+    var acc = bytes("")
+    if init != "":
+        var iu = pfd_url_resolve(url, replace(init, "$RepresentationID$", repid))
+        var ir = http_request(iu, "GET")
+        if int(ir["status"]) != 200:
+            print("error: init HTTP " + str(ir["status"]))
+            exit(1)
+        acc = bytes_concat(acc, bytes(ir["body"]))
+    var n = startnum
+    var end = startnum + nseg
+    while n < end:
+        var mt = pfd_dash_num(media, n)
+        mt = replace(mt, "$RepresentationID$", repid)
+        var su = pfd_url_resolve(url, mt)
+        var sr = http_request(su, "GET")
+        var st = int(sr["status"])
+        if st == 404:
+            break
+        if st != 200 and st != 206:
+            print("error: 分片 " + str(n) + " HTTP " + str(st))
+            exit(1)
+        acc = bytes_concat(acc, bytes(sr["body"]))
+        n += 1
+    # 输出名
+    var name = out
+    if name == "":
+        var bn = pfd_basename_url(url)
+        var dot = pfd_find(bn, ".mpd")
+        if dot >= 0:
+            bn = bn[0:dot]
+        if bn == "":
+            bn = "dash"
+        name = bn + ".mp4"
+    name = pfd_sanitize(name)
+    var path = pfd_join(dir, name)
+    write_bytes(path, acc)
+    print("saved " + path + " (" + str(bytes_len(acc)) + " bytes)")
+
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
     print("用法: pxfd [-c 配置文件] <子命令> [参数]")
     print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段] [--checksum algo:hex]")
     print("  pxfd hls <m3u8> [-o 文件名] [-d 目录]    HLS 点播下载")
+    print("  pxfd dash <mpd> [-o 文件名] [-d 目录]      DASH 点播下载")
     print("  pxfd version / pxfd help")
     print("配置: key=value（默认 ~/.config/pxfd/pxfd.conf 或 ./pxfd.conf）；env 形如 PXFD_DIR")
 
@@ -1158,6 +1355,29 @@ def main():
                     url = t3
             i3 += 1
         pfd_cmd_hls(url, out, dir)
+        exit(0)
+    if sub == "dash":
+        var url = ""
+        var out = ""
+        var dir = pfd_eff(cfg, "dir", ".")
+        var i4 = 2
+        while i4 < len(a):
+            var t4 = a[i4]
+            if t4 == "-o" or t4 == "--out":
+                i4 += 1
+                if i4 < len(a):
+                    out = a[i4]
+            elif t4 == "-d" or t4 == "--dir":
+                i4 += 1
+                if i4 < len(a):
+                    dir = a[i4]
+            elif starts_with(t4, "-"):
+                print("warn: 忽略未知选项 " + t4)
+            else:
+                if url == "":
+                    url = t4
+            i4 += 1
+        pfd_cmd_dash(url, out, dir)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()
