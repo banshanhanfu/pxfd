@@ -14,7 +14,7 @@
 - [x] **M1** 走通骨架：`pxfd get <URL>` 单连接下载 + 安全文件名
 - [x] M2 多连接分段（spawn）+ 探测/回退单连接（动态再分割与 per-host 见下）
 - [ ] M2b 动态再分割 + per-host 连接策略 + Retry-After
-- [ ] M3 续传控制文件 + 校验
+- [x] M3 断点续传控制文件(.pxfd) + 校验(sha256/md5/sha1)
 - [ ] M4 `key=value` 配置（文件 / 环境变量 / CLI 三层）
 - [ ] M5 RPC（JSON-RPC over HTTP）
 - [ ] M6 WebSocket 通知

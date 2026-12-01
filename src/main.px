@@ -1,10 +1,10 @@
 # ============================================================
 # pxfd —— PuXian Files Download
-# 入口：子命令分发（M1 get/version/help；M2 多连接分段）
+# 入口：子命令分发（M1 get/version/help；M2 多连接分段；M3 续传+校验）
 # 运行形态：px build 静态二进制（spawn 并发仅编译轨）
 # ============================================================
 
-# ---- 小工具 ----
+# ---- 基础小工具 ----
 def pfd_find(s, sub):
     var n = len(s)
     var m = len(sub)
@@ -47,7 +47,27 @@ def pfd_parse_size(s):
         return int(t[0:len(t) - 1]) * 1024 * 1024 * 1024
     return int(t)
 
-# URL → 文件名建议（去 query/fragment，取最后一个 '/' 之后）
+def pfd_set_char(s, idx, ch):
+    var out = ""
+    var i = 0
+    while i < len(s):
+        if i == idx:
+            out = out + ch
+        else:
+            out = out + s[i]
+        i += 1
+    return out
+
+def pfd_count_ones(s):
+    var c = 0
+    var i = 0
+    while i < len(s):
+        if s[i] == "1":
+            c += 1
+        i += 1
+    return c
+
+# URL → 文件名建议
 def pfd_basename_url(url):
     var s = url
     var i = pfd_find(s, "#")
@@ -95,7 +115,7 @@ def pfd_cd_filename(cd):
             v = v[0:semi]
     return pfd_trim(v)
 
-# 安全文件名：只留 basename，替换危险字符，禁止空/./..
+# 安全文件名
 def pfd_sanitize(name):
     var n = str(name)
     var slash = -1
@@ -134,7 +154,7 @@ def pfd_join(dir, name):
         return dir + name
     return dir + "/" + name
 
-# ---- M2：Range 探测（Content-Range 取总大小）----
+# ---- Range 探测 ----
 def pfd_cr_total(cr):
     var i = pfd_find(cr, "/")
     if i < 0:
@@ -145,7 +165,7 @@ def pfd_cr_total(cr):
     return int(t)
 
 def pfd_probe(url):
-    var out = {"ok": false, "ranges": false, "size": -1, "status": 0}
+    var out = {"ok": false, "ranges": false, "size": -1, "status": 0, "etag": ""}
     var r = http_request(url, "GET", null, {"Range": "bytes=0-0"})
     var st = int(r["status"])
     out["status"] = st
@@ -153,15 +173,54 @@ def pfd_probe(url):
         out["ok"] = true
         out["ranges"] = true
         out["size"] = pfd_cr_total(pfd_header_get(r["headers"], "Content-Range"))
+        out["etag"] = pfd_header_get(r["headers"], "ETag")
     elif st == 200:
         out["ok"] = true
         out["ranges"] = false
         var cl = pfd_header_get(r["headers"], "Content-Length")
         if cl != "":
             out["size"] = int(cl)
+        out["etag"] = pfd_header_get(r["headers"], "ETag")
     return out
 
-# 单个分片 worker：Range 取 → 校验长度 → write_at 偏移写
+# ---- 控制文件（断点续传）----
+def pfd_save_ctrl(ctrl, url, size, etag, chunk, n, done):
+    var d = {"url": url, "size": size, "etag": etag, "chunk": chunk, "n": n, "done": done}
+    write_file(ctrl, json_stringify(d))
+
+def pfd_load_ctrl(ctrl, url, size, chunk, n, etag):
+    # 返回 {ok:bool, done:str}
+    var r = {"ok": false, "done": ""}
+    if not exists(ctrl):
+        return r
+    var d = json_parse(read_file(ctrl))
+    if type(d) != "dict":
+        return r
+    if not d.has("url") or not d.has("size"):
+        return r
+    if not d.has("chunk") or not d.has("n") or not d.has("done"):
+        return r
+    if str(d["url"]) != url:
+        return r
+    if int(d["size"]) != size:
+        return r
+    if int(d["chunk"]) != chunk:
+        return r
+    if int(d["n"]) != n:
+        return r
+    var ce = ""
+    if d.has("etag"):
+        ce = str(d["etag"])
+    if ce != "" and etag != "" and ce != etag:
+        return r
+    var dn = str(d["done"])
+    if len(dn) != n:
+        return r
+    r["ok"] = true
+    r["done"] = dn
+    return r
+
+# ---- 分片 worker ----
 def pfd_seg_worker(url, path, start, end, idx, state):
     var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
     var r = http_request(url, "GET", null, hh)
@@ -178,50 +237,93 @@ def pfd_seg_worker(url, path, start, end, idx, state):
     write_at(path, start, body)
     state.set("s" + str(idx), "ok")
 
-# 分段下载：返回 "" 表示成功，否则错误串
-def pfd_segmented(url, path, size, conns, out):
-    write_bytes(path, "")
-    truncate_file(path, size)
+# ---- 分段下载（含续传）----
+def pfd_segmented(url, path, size, conns, etag, out):
     var chunk = (size + conns - 1) // conns
+    var n = (size + chunk - 1) // chunk
+    var ctrl = path + ".pxfd"
+    var done = ""
+    var use_resume = false
+    if exists(path) and int(file_size(path)) == size:
+        var c = pfd_load_ctrl(ctrl, url, size, chunk, n, etag)
+        if c["ok"]:
+            done = str(c["done"])
+            use_resume = true
+    if not use_resume:
+        write_bytes(path, "")
+        truncate_file(path, size)
+        var k = 0
+        while k < n:
+            done = done + "0"
+            k += 1
+        pfd_save_ctrl(ctrl, url, size, etag, chunk, n, done)
+    # 启动缺失分片
     var state = {}
-    var n = 0
+    var launched = 0
     var i = 0
-    while i < conns:
-        var start = i * chunk
-        if start >= size:
-            i = conns
-        else:
+    while i < n:
+        if done[i] == "0":
+            var start = i * chunk
             var end = start + chunk - 1
             if end >= size:
                 end = size - 1
             state.set("s" + str(i), "wait")
             spawn pfd_seg_worker(url, path, start, end, i, state)
-            n += 1
-            i += 1
+            launched += 1
+        i += 1
+    if launched == 0:
+        os_remove_all(ctrl)
+        return ""
     while true:
-        var okn = 0
         var err = ""
+        var changed = false
         var j = 0
-        while j < conns:
+        while j < n:
             var key = "s" + str(j)
             if state.has(key):
                 var v = str(state[key])
-                if v == "ok":
-                    okn += 1
+                if v == "ok" and done[j] == "0":
+                    done = pfd_set_char(done, j, "1")
+                    changed = true
                 elif starts_with(v, "err"):
                     err = v
-                    j = conns
+                    j = n
             j += 1
+        if changed:
+            pfd_save_ctrl(ctrl, url, size, etag, chunk, n, done)
         if err != "":
             out.set("err", err)
+            pfd_save_ctrl(ctrl, url, size, etag, chunk, n, done)
             return err
-        if okn >= n:
+        if pfd_count_ones(done) >= n:
+            os_remove_all(ctrl)
             return ""
         sleep(5)
     return ""
 
-# ---- 下载主流程（探测 → 分段/单连接）----
-def pfd_cmd_get(url, out_path, dir, conns, min_split):
+# ---- 校验 ----
+def pfd_verify(path, algo, expect):
+    if expect == "":
+        return true
+    var data = read_file(path)
+    var hex = ""
+    if algo == "sha256" or algo == "sha-256":
+        hex = sha256(data)
+    elif algo == "md5":
+        hex = md5(data)
+    elif algo == "sha1" or algo == "sha-1":
+        hex = sha1(data)
+    else:
+        print("warn: 未知校验算法 " + algo + "（支持 sha256/md5/sha1），跳过")
+        return true
+    if to_lower(hex) == to_lower(expect):
+        print("checksum OK (" + algo + ")")
+        return true
+    print("error: checksum mismatch " + algo + " got=" + hex + " want=" + expect)
+    return false
+
+# ---- 下载主流程 ----
+def pfd_cmd_get(url, out_path, dir, conns, min_split, ck_algo, ck_hex):
     if url == "":
         print("error: 缺少 URL")
         exit(1)
@@ -236,10 +338,11 @@ def pfd_cmd_get(url, out_path, dir, conns, min_split):
         print("error: HTTP " + str(p["status"]))
         exit(1)
     var size = int(p["size"])
+    var etag = str(p["etag"])
     if p["ranges"] and conns > 1 and size > 0 and size >= min_split:
         print("segmented: " + str(conns) + " conns, size=" + str(size))
         var so = {}
-        var e = pfd_segmented(url, path, size, conns, so)
+        var e = pfd_segmented(url, path, size, conns, etag, so)
         if e != "":
             print("error: segment " + e)
             exit(1)
@@ -255,14 +358,15 @@ def pfd_cmd_get(url, out_path, dir, conns, min_split):
             exit(1)
         write_bytes(path, r["body"])
         print("saved " + path + " (" + str(file_size(path)) + " bytes, single)")
+    if not pfd_verify(path, ck_algo, ck_hex):
+        exit(1)
 
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
     print("用法: pxfd <子命令> [参数]")
-    print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段(如 1M)]")
+    print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段] [--checksum algo:hex]")
     print("  pxfd version / pxfd help")
 
-# ---- 入口 ----
 def main():
     var a = args()
     if len(a) < 2:
@@ -281,6 +385,7 @@ def main():
         var dir = "."
         var conns = 8
         var min_split = 1048576
+        var ck = ""
         var i = 2
         while i < len(a):
             var t = a[i]
@@ -300,13 +405,28 @@ def main():
                 i += 1
                 if i < len(a):
                     min_split = pfd_parse_size(a[i])
+            elif t == "--checksum":
+                i += 1
+                if i < len(a):
+                    ck = a[i]
+            elif starts_with(t, "--checksum="):
+                ck = t[11:len(t)]
             elif starts_with(t, "-"):
                 print("warn: 忽略未知选项 " + t)
             else:
                 if url == "":
                     url = t
             i += 1
-        pfd_cmd_get(url, out, dir, conns, min_split)
+        var ck_algo = "sha256"
+        var ck_hex = ""
+        if ck != "":
+            var ci = pfd_find(ck, ":")
+            if ci >= 0:
+                ck_algo = to_lower(ck[0:ci])
+                ck_hex = ck[ci + 1:len(ck)]
+            else:
+                ck_hex = ck
+        pfd_cmd_get(url, out, dir, conns, min_split, ck_algo, ck_hex)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()

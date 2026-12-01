@@ -1,0 +1,15 @@
+# PuXian 语言缺陷 / 易踩点（pxfd 开发实录）
+
+> 记录开发 pxfd 过程中遇到的 **PuXian（普贤）语言/运行时层** 的问题。基线：**px 0.2.451 / aarch64 / C 轨**，2026-11-30 起随开发累积。
+> 约定：只记「语言/运行时/内建」层面的缺陷或反直觉点；pxfd 自身 bug 不放这里。
+
+| 编号 | 级别 | 现象 | 复现/要点 | 影响 | 建议 |
+|---|---|---|---|---|---|
+| PX-001 | 易踩 | `truncate_file(path, size)` 在**文件不存在**时不创建，直接抛 `io: 截断文件失败 ... No such file or directory` | `truncate_file("/tmp/x", 100)` 且 /tmp/x 不存在 → 运行时错误 | 分段下载预分配时首个 bug | 先 `write_bytes(path, "")` 建空文件再 truncate；或文档注明 truncate 不建文件 |
+| PX-002 | 易踩 | `read_file_opt(path)` 名字像"可选返回 null"，实际文件缺失返回 **Err(...)** 而非 null | `read_file_opt("/nope")` → `Err(io: 读取文件失败 ...)` | 用它做"可选读"会误判 | 用 `exists(path)` 守卫后再 `read_file`；或文档澄清 |
+| PX-003 | 语法限制 | **不支持单行 `if cond: stmt`**（必须换行 + 缩进块） | `if x: y = 1` → 词法/语法错误 | 写惯 C/Python 易中招 | 一律块形式；可在文档显著位置提示 |
+| PX-004 | 缺口 | **无内置 `index_of`**（`strings` stdlib 里有，但不是默认可见的内建）；找子串需自写扫描或 `contains` | — | 需手写 `find` 工具函数 | 考虑把 `index_of/last_index_of` 提升为内建，或在快速参考里澄清其为 stdlib |
+| PX-005 | 能力缺口 | **`http_get_stream(url, handler)` 不接受自定义请求头/Range**，无法做"带 Range 的流式分段下载" | 只能整段 `http_request` 拉到内存 | 大文件分段时**每分片整段缓冲**、内存偏高 | 建议 `http_request`/`http_get_stream` 支持流式响应体（回调或返回流句柄），以便边收边落盘/限定缓冲 |
+| PX-006 | 发行缺口 | aarch64 **缺 QUIC/H3 预置库**（ngtcp2 + openssl-quictls），VM 轨 `pxc_vm/pxvm` 仅 x86_64 | 见 pxfd 早期调研 | aarch64 暂用 H1/H2 | （已安排官方处理，后续 H3 即插） |
+
+> 备注（非缺陷，workaround 要点）：`bytes_len(bytes(s))` 取字节数（`len(s)` 是字符数，二进制要用 bytes）；`write_at(path, offset, content)` 支持偏移写、文件不存在自动创建；`http_request` 返回体二进制安全（`bytes(body)` 保真）；整数整除用 `//`。
