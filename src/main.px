@@ -9,6 +9,7 @@
 var PFD_JOBS = {}
 var PFD_SEQ = 0
 var PFD_TOKEN = ""
+var PFD_WS_ON = false
 
 def pfd_find(s, sub):
     var n = len(s)
@@ -548,7 +549,8 @@ def pfd_add_uri(uris, opts):
         "_min_split": 1048576, "_paused": false, "_cancel": false, "uris": uris,
         "files": [{"path": path, "uris": uris}]}
     PFD_JOBS.set(gid, job)
-    spawn pfd_job_run(job)
+    spawn pfd_job_wrap(job)
+    pfd_notify("aria2.onDownloadStart", gid)
     return gid
 
 def pfd_jobs_list(kind):
@@ -676,6 +678,7 @@ def pfd_rpc_one(obj):
         var j = PFD_JOBS[str(args[0])]
         j["_paused"] = true
         j["status"] = "paused"
+        pfd_notify("aria2.onDownloadPause", str(args[0]))
         return pfd_rpc_ok(id, str(args[0]))
     if m == "unpause":
         if len(args) < 1 or not PFD_JOBS.has(str(args[0])):
@@ -683,6 +686,7 @@ def pfd_rpc_one(obj):
         var j = PFD_JOBS[str(args[0])]
         j["_paused"] = false
         j["status"] = "active"
+        pfd_notify("aria2.onDownloadStart", str(args[0]))
         return pfd_rpc_ok(id, str(args[0]))
     if m == "removeDownloadResult":
         return pfd_rpc_ok(id, "OK")
@@ -764,12 +768,40 @@ def pfd_rpc_handler(req):
     var jbody = json_stringify(resp)
     return {"status": 200, "headers": {"Content-Type": "application/json"}, "body": jbody}
 
-def pfd_serve(port, host, secret):
+def pfd_ws_onconn(conn):
+    if conn < 0:
+        return
+    return
+
+def pfd_ws_serve_loop(wport):
+    ws_serve(wport, pfd_ws_onconn)
+
+def pfd_notify(method, gid):
+    if not PFD_WS_ON:
+        return
+    var n = {"jsonrpc": "2.0", "method": method, "params": [{"gid": str(gid)}]}
+    ws_broadcast(json_stringify(n))
+
+def pfd_job_wrap(job):
+    pfd_job_run(job)
+    var st = str(job["status"])
+    if st == "complete":
+        pfd_notify("aria2.onDownloadComplete", job["gid"])
+    elif st == "error":
+        pfd_notify("aria2.onDownloadError", job["gid"])
+    elif st == "removed":
+        pfd_notify("aria2.onDownloadStop", job["gid"])
+
+def pfd_serve(port, host, secret, wport):
     PFD_TOKEN = secret
     var tk = "none"
     if secret != "":
         tk = "set"
     print("pxfd RPC listening on " + host + ":" + str(port) + "  (POST /jsonrpc, token=" + tk + ")")
+    if wport > 0:
+        PFD_WS_ON = true
+        spawn pfd_ws_serve_loop(wport)
+        print("pxfd WebSocket notifications on ws://0.0.0.0:" + str(wport) + "/")
     http_serve(port, pfd_rpc_handler, {"host": host})
 
 def pfd_usage():
@@ -863,6 +895,7 @@ def main():
     if sub == "serve":
         var rl = pfd_eff(cfg, "rpc-listen", "127.0.0.1:6800")
         var rs = pfd_eff(cfg, "rpc-secret", "")
+        var wport = 0
         var i2 = 2
         while i2 < len(a):
             var t2 = a[i2]
@@ -874,6 +907,10 @@ def main():
                 i2 += 1
                 if i2 < len(a):
                     rs = a[i2]
+            elif t2 == "--rpc-ws-port":
+                i2 += 1
+                if i2 < len(a):
+                    wport = int(a[i2])
             i2 += 1
         var colon = pfd_find(rl, ":")
         var host = rl
@@ -884,7 +921,7 @@ def main():
         if host != "127.0.0.1" and host != "localhost" and rs == "":
             print("error: 绑定非回环地址必须设置 rpc-secret（安全默认）")
             exit(1)
-        pfd_serve(port, host, rs)
+        pfd_serve(port, host, rs, wport)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()

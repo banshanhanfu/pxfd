@@ -12,4 +12,6 @@
 | PX-005 | 能力缺口 | **`http_get_stream(url, handler)` 不接受自定义请求头/Range**，无法做"带 Range 的流式分段下载" | 只能整段 `http_request` 拉到内存 | 大文件分段时**每分片整段缓冲**、内存偏高 | 建议 `http_request`/`http_get_stream` 支持流式响应体（回调或返回流句柄），以便边收边落盘/限定缓冲 |
 | PX-006 | 发行缺口 | aarch64 仍**缺 QUIC/H3 预置库**（ngtcp2 + openssl-quictls）；注：`pxvm`(.pxe 宿主) 已自 **0.2.456** 起随 aarch64 包提供 | 0.2.456 包内 `bootstrap/pxvm` 为 aarch64 静态件、可用；`libngtcp2/libssl.a` 仍无 | aarch64 暂用 H1/H2 | H3 待官方补 QUIC 预置库即插 |
 
+| PX-007 | 能力缺口 | `http_serve` 无法在**同一端口**做 WebSocket 升级（handler 只拿到 req、拿不到 fd/upgrade）；`ws_serve` 是**独立端口**且绑 `INADDR_ANY`（无 host 选项） | ws 只能另起端口 | 与 aria2「同端口 `/jsonrpc` WS」不兼容；pxfd 用独立 **opt-in** WS 端口 `--rpc-ws-port`（默认关）规避 AND 避免外露 | 建议 http_serve 支持 WS upgrade 钩子，或 ws_serve 支持 host/loopback 绑定 |
+
 > 备注（非缺陷，workaround 要点）：`bytes_len(bytes(s))` 取字节数（`len(s)` 是字符数，二进制要用 bytes）；`write_at(path, offset, content)` 支持偏移写、文件不存在自动创建；`http_request` 返回体二进制安全（`bytes(body)` 保真）；整数整除用 `//`。

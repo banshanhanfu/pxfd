@@ -17,7 +17,7 @@
 - [x] M3 断点续传控制文件(.pxfd) + 校验(sha256/md5/sha1)
 - [x] M4 `key=value` 配置（CLI > 环境变量 PXFD_* > 文件 > 默认）+ examples/pxfd.conf
 - [x] M5 `serve` + JSON-RPC over HTTP `/jsonrpc`（aria2 兼容方法子集 + token + 异步任务/进度）
-- [ ] M6 WebSocket 通知
+- [x] M6 WebSocket 通知（独立 opt-in 端口 `--rpc-ws-port`，aria2.onDownload*）
 - [ ] M7+ HLS 点播等
 
 ## 构建与运行
@@ -28,7 +28,7 @@ px build src/main.px            # 产物：src/build/main（静态 ELF）
 src/build/main version
 src/build/main get https://example.com/file.zip -d ./downloads
 # RPC 守护进程（AriaNg 可连）：
-src/build/main serve --rpc-listen 127.0.0.1:6800 --rpc-secret CHANGE_ME
+src/build/main serve --rpc-listen 127.0.0.1:6800 --rpc-secret CHANGE_ME [--rpc-ws-port 6801]
 ```
 
 ## 目录
