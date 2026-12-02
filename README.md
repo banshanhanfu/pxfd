@@ -49,6 +49,7 @@
 - [x] M33 HTTP 连接级超时 / 流式（PX-005）：自写 HTTP/1.1 Range 流式客户端（tcp+SO_RCVTIMEO，边收边 write_at，支持自定义头/Range），`get` 分段与 RPC job 均用；https/chunked 回退整段
 - [x] M34 多文件种子做种（分片↔文件映射）：按 files 顺序读入拼接为同一数据体做种（跨文件分片正确）
 - [x] M35 aria2 高价值补齐：BT **Multi-Tracker（announce-list）** + **UDP tracker（BEP15）** + 自研流式支持 **HTTP 代理**（`PFD_PROXY`，仅流式用，避免 builtin 冲突）；新增 `docs/aria2-对比.md`
+- [x] M36 aria2 兼容续补：**`--load-cookies`（Netscape 格式）** + **`--input-file`/`-i` 批量 URL**（`get`）
 
 ## 构建与运行
 

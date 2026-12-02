@@ -17,7 +17,7 @@
 | | 代理（http/https/ftp/all_proxy 环境变量）、代理鉴权 | ~（`--proxy` 已接入自研流式；env 代理✗、代理鉴权✗） |
 | | gzip/deflate 解码 | ✗（流式 `Accept-Encoding: identity`；整段路径依赖 builtin） |
 | | chunked 传输 | ~（流式遇 chunked 回退整段） |
-| | Cookie **文件加载/保存**（Firefox3/Chromium/Netscape）、netrc | ✗（仅 `--cookie` 内联） |
+| | Cookie 文件加载/保存（Netscape 等）、netrc | ~（`--cookie` 内联 + **`--load-cookies` 加载 Netscape** ✓；**保存 ✗**、netrc ✗） |
 | | 持久连接 keep-alive | ✗（自研流式用 `Connection: close`） |
 | | HTTPS 自定义 CA / 客户端证书 | ✗ |
 | | FTP/SFTP over HTTP Proxy、FTP 续传 | ✗ |

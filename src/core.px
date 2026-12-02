@@ -156,6 +156,26 @@ def pfd_merge_hdr(extra):
         d.set(str(k), str(extra[k]))
     return d
 
+def pfd_load_netscape_cookies(path):
+    if not exists(path):
+        return ""
+    var txt = read_file(path)
+    var lines = split(txt, "\n")
+    var out = ""
+    for ln in lines:
+        var l = pfd_trim(ln)
+        if l == "" or starts_with(l, "#"):
+            continue
+        var f = split(l, "\t")
+        if len(f) >= 7:
+            var nm = pfd_trim(f[5])
+            var vl = pfd_trim(f[6])
+            if nm != "":
+                if out != "":
+                    out = out + "; "
+                out = out + nm + "=" + vl
+    return out
+
 def pfd_probe(url):
     var out = {"ok": false, "ranges": false, "size": -1, "status": 0, "etag": ""}
     var r = http_request(url, "GET", null, pfd_merge_hdr({"Range": "bytes=0-0"}), PFD_OPTS)

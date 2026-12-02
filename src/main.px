@@ -66,6 +66,7 @@ def main():
         var conns = int(pfd_eff(cfg, "max-connection-per-server", pfd_eff(cfg, "split", "8")))
         var min_split = pfd_parse_size(pfd_eff(cfg, "min-split-size", "1M"))
         var ck = pfd_eff(cfg, "checksum", "")
+        var infile = ""
         var i = 2
         while i < len(a):
             var t = a[i]
@@ -91,6 +92,16 @@ def main():
                     ck = a[i]
             elif starts_with(t, "--checksum="):
                 ck = t[11:len(t)]
+            elif t == "--load-cookies":
+                i += 1
+                if i < len(a):
+                    var ckf = pfd_load_netscape_cookies(a[i])
+                    if ckf != "":
+                        PFD_HDRS.set("Cookie", ckf)
+            elif t == "-i" or t == "--input-file":
+                i += 1
+                if i < len(a):
+                    infile = a[i]
             elif t == "--header":
                 i += 1
                 if i < len(a):
@@ -148,6 +159,20 @@ def main():
             var cci = pfd_find(chv, ":")
             if cci > 0:
                 PFD_HDRS.set(pfd_trim(chv[0:cci]), pfd_trim(chv[cci + 1:len(chv)]))
+        if infile != "":
+            var ulines = split(read_file(infile), "\n")
+            for uln in ulines:
+                var uu = pfd_trim(uln)
+                if uu == "" or starts_with(uu, "#"):
+                    continue
+                var oneurl = uu
+                var oneout = out
+                var oi = pfd_find(uu, " out=")
+                if oi >= 0:
+                    oneurl = pfd_trim(uu[0:oi])
+                    oneout = pfd_trim(uu[oi + 5:len(uu)])
+                pfd_cmd_get(oneurl, oneout, dir, conns, min_split, ck_algo, ck_hex)
+            exit(0)
         pfd_cmd_get(url, out, dir, conns, min_split, ck_algo, ck_hex)
         exit(0)
     if sub == "serve":
