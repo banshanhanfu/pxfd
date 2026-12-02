@@ -22,6 +22,8 @@ var PFD_HLS_MAXPOLLS = 60
 var PFD_DHT_ID = bytes("")
 var PFD_DHT_RT = []
 var PFD_BT_DHT_VERBOSE = false
+var PFD_PEER_PEX_ID = -1
+var PFD_BT_PEX_PEERS = []
 
 def pfd_find(s, sub):
     var n = len(s)
@@ -1890,6 +1892,42 @@ def pfd_dht_find_node(ip, port, target):
         return pfd_dht_parse_nodes_id(bytes(r["nodes"]))
     return []
 
+def pfd_dht_refresh():
+    var rounds = 0
+    while rounds < 2:
+        var target = pfd_node_id()
+        var cand = pfd_dht_rt_nodes()
+        if len(cand) == 0:
+            return
+        var picked = 0
+        while picked < 3:
+            var besti = -1
+            var k = 0
+            while k < len(cand):
+                if besti < 0:
+                    besti = k
+                else:
+                    if pfd_xor_cmp(target, cand[k]["id"], cand[besti]["id"]) < 0:
+                        besti = k
+                k += 1
+            if besti < 0:
+                break
+            var nd = cand[besti]
+            var nc = []
+            var m = 0
+            while m < len(cand):
+                if m != besti:
+                    nc.append(cand[m])
+                m += 1
+            cand = nc
+            var ns = pfd_dht_find_node(str(nd["ip"]), int(nd["port"]), target)
+            var j = 0
+            while j < len(ns):
+                pfd_dht_rt_add(ns[j]["id"], ns[j]["ip"], ns[j]["port"])
+                j += 1
+            picked += 1
+        rounds += 1
+
 def pfd_dht_lookup(ih):
     pfd_dht_ensure_id()
     var seeds = PFD_BT_NODES
@@ -1907,6 +1945,7 @@ def pfd_dht_lookup(ih):
                 pfd_dht_rt_add(ns[ni]["id"], ns[ni]["ip"], ns[ni]["port"])
                 ni += 1
         si += 1
+    pfd_dht_refresh()
     var cand = pfd_dht_rt_nodes()
     if len(cand) == 0:
         return []
@@ -2063,6 +2102,18 @@ def pfd_piece_download(fd, pi, thisplen, block):
         if mm["id"] == -1:
             print("error: peer 断开(分片 " + str(pi) + ")")
             exit(1)
+        if mm["id"] == 20:
+            var ep = mm["payload"]
+            if bytes_len(ep) >= 1:
+                var eid = bytes_get(ep, 0)
+                if eid == 2:
+                    pfd_bt_pex_parse(bytes_slice(ep, 1, bytes_len(ep)))
+                elif eid == 0:
+                    var hd = pfd_bt_dec(bytes_slice(ep, 1, bytes_len(ep)), 0)[0]
+                    if type(hd) == "dict" and hd.has("m"):
+                        var hm = hd["m"]
+                        if type(hm) == "dict" and hm.has("ut_pex"):
+                            PFD_PEER_PEX_ID = int(hm["ut_pex"])
         if mm["id"] == 7:
             var pay = mm["payload"]
             var midx = pfd_be32(pay, 0)
@@ -2174,6 +2225,8 @@ def pfd_bt_download(fd, t, out, dir):
             fi += 1
         var msum = "saved " + base + " (" + str(len(files)) + " files, "
         print(msum + str(bytes_len(filebytes)) + " bytes, sha1 ok)")
+    if len(PFD_BT_PEX_PEERS) > 0:
+        print("PEX peers learned: " + str(len(PFD_BT_PEX_PEERS)))
     if PFD_BT_DHT and PFD_BT_ANNOUNCE:
         pfd_dht_announce(t["info_hash"], 6881)
         print("DHT announce_peer sent to " + str(len(PFD_DHT_TOKENS)) + " nodes")
@@ -2222,21 +2275,60 @@ def pfd_magnet_parse(uri):
                 res["trackers"].append(pfd_url_decode(v))
     return res
 
-def pfd_bt_get_metadata(fd, ih):
-    var my_meta_id = 1
+def pfd_bt_pex_parse(payload):
+    var d = pfd_bt_dec(payload, 0)[0]
+    if type(d) == "dict" and d.has("added"):
+        var ab = bytes(d["added"])
+        var n = bytes_len(ab) // 6
+        var i = 0
+        while i < n:
+            var off = i * 6
+            var a1 = str(bytes_get(ab, off)) + "." + str(bytes_get(ab, off + 1))
+            var a2 = "." + str(bytes_get(ab, off + 2)) + "." + str(bytes_get(ab, off + 3))
+            var po = bytes_get(ab, off + 4) * 256 + bytes_get(ab, off + 5)
+            PFD_BT_PEX_PEERS.append({"ip": a1 + a2, "port": po})
+            i += 1
+
+def pfd_bt_send_pex(fd, pex_id, peers):
+    var compact = bytes("")
+    var n = 0
+    var i = 0
+    while i < len(peers):
+        var ip = str(peers[i]["ip"])
+        var parts = split(ip, ".")
+        if len(parts) == 4:
+            compact = bytes_concat(compact, int_to_bytes(int(parts[0]), 1))
+            compact = bytes_concat(compact, int_to_bytes(int(parts[1]), 1))
+            compact = bytes_concat(compact, int_to_bytes(int(parts[2]), 1))
+            compact = bytes_concat(compact, int_to_bytes(int(parts[3]), 1))
+            var po = int(peers[i]["port"])
+            compact = bytes_concat(compact, int_to_bytes(po // 256, 1))
+            compact = bytes_concat(compact, int_to_bytes(po % 256, 1))
+            n += 1
+        i += 1
+    var msg = {}
+    msg.set("added", compact)
+    msg.set("added.f", pfd_zeros(n))
+    msg.set("dropped", bytes(""))
+    var pl = bytes_concat(int_to_bytes(pex_id, 1), pfd_bt_enc(msg))
+    pfd_bt_send_msg(fd, 20, pl)
+
+def pfd_bt_ext_greet(fd):
     var mm = {}
-    mm.set("ut_metadata", my_meta_id)
+    mm.set("ut_metadata", 1)
+    mm.set("ut_pex", 2)
     var m = {}
     m.set("m", mm)
     var hp = bytes_concat(int_to_bytes(0, 1), pfd_bt_enc(m))
     pfd_bt_send_msg(fd, 20, hp)
-    var peer_ut = -1
-    var msize = -1
-    var got_hs = false
-    while not got_hs:
+
+def pfd_bt_ext_hello(fd):
+    pfd_bt_ext_greet(fd)
+    var res = {"ut_metadata": -1, "ut_pex": -1, "metadata_size": -1}
+    while true:
         var msg = pfd_bt_read_msg(fd)
         if msg["id"] == -1:
-            return {}
+            return res
         if msg["id"] == 20:
             var pl = msg["payload"]
             if bytes_len(pl) >= 1 and bytes_get(pl, 0) == 0:
@@ -2244,11 +2336,20 @@ def pfd_bt_get_metadata(fd, ih):
                 if type(d) == "dict":
                     if d.has("m"):
                         var mp = d["m"]
-                        if type(mp) == "dict" and mp.has("ut_metadata"):
-                            peer_ut = int(mp["ut_metadata"])
+                        if type(mp) == "dict":
+                            if mp.has("ut_metadata"):
+                                res["ut_metadata"] = int(mp["ut_metadata"])
+                            if mp.has("ut_pex"):
+                                res["ut_pex"] = int(mp["ut_pex"])
                     if d.has("metadata_size"):
-                        msize = int(d["metadata_size"])
-                    got_hs = true
+                        res["metadata_size"] = int(d["metadata_size"])
+                return res
+    return res
+
+def pfd_bt_get_metadata(fd, ih, peer_meta):
+    var my_meta_id = 1
+    var peer_ut = int(peer_meta["ut_metadata"])
+    var msize = int(peer_meta["metadata_size"])
     if peer_ut < 0 or msize <= 0:
         return {}
     var npc = (msize + 16383) // 16384
@@ -2278,6 +2379,8 @@ def pfd_bt_get_metadata(fd, ih):
                             got = true
                         elif int(dd["msg_type"]) == 2:
                             return {}
+                elif bytes_len(pp2) >= 1 and bytes_get(pp2, 0) == 2:
+                    pfd_bt_pex_parse(bytes_slice(pp2, 1, bytes_len(pp2)))
         pce += 1
     if to_lower(sha1(buf)) != to_lower(bytes_to_hex(ih)):
         print("error: 元数据 sha1 不等于 info_hash")
@@ -2310,7 +2413,11 @@ def pfd_cmd_magnet(uri, out, dir):
         fd = tcp_connect(str(peers[i]["ip"]), int(peers[i]["port"]))
         if pfd_bt_handshake(fd, ih, pid):
             print("handshake ok: " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
-            info = pfd_bt_get_metadata(fd, ih)
+            var peermeta = pfd_bt_ext_hello(fd)
+            PFD_PEER_PEX_ID = int(peermeta["ut_pex"])
+            if PFD_PEER_PEX_ID >= 0 and len(peers) > 0:
+                pfd_bt_send_pex(fd, PFD_PEER_PEX_ID, peers)
+            info = pfd_bt_get_metadata(fd, ih, peermeta)
             if type(info) == "dict" and len(info) > 0:
                 break
         tcp_close(fd)
@@ -2362,6 +2469,7 @@ def pfd_cmd_bt(torrent_path, out, dir):
         tcp_close(fd)
         exit(1)
     print("handshake ok: " + str(peers[0]["ip"]) + ":" + str(peers[0]["port"]))
+    pfd_bt_ext_greet(fd)
     pfd_bt_download(fd, t, out, dir)
 
 def pfd_usage():
