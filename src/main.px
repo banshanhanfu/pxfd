@@ -27,6 +27,8 @@ var PFD_BT_PEX_PEERS = []
 var PFD_DHTN_RT = []
 var PFD_DHTN_PEERS = {}
 var PFD_DHTN_SECRET = bytes("")
+var PFD_BT_STEAL_MS = 0
+var PFD_BT_RATE = 0
 
 def pfd_find(s, sub):
     var n = len(s)
@@ -2675,6 +2677,11 @@ def pfd_bt_block_worker(peer, ctx, wid):
     var state = ctx["st"]
     var tmpdir = ctx["td"]
     var retry = ctx["rt"]
+    var ts = ctx["ts"]
+    var got = ctx["got"]
+    var rl = ctx["rl"]
+    var rate = int(ctx["rate"])
+    var steal = int(ctx["steal"])
     var piece_length = int(t["piece_length"])
     var length = int(t["length"])
     var pieces = t["pieces"]
@@ -2703,6 +2710,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
     var W = 16
     var inflight = []
     var totalblocks = len(blocks)
+    var idle = 0
     while true:
         while outstanding < W:
             var found = -1
@@ -2710,8 +2718,19 @@ def pfd_bt_block_worker(peer, ctx, wid):
             while idx < totalblocks:
                 var bp = int(blocks[idx][0])
                 var key = str(bp) + ":" + str(int(blocks[idx][1]))
-                if not verified.has(str(bp)) and not claimed.has(key):
+                var canuse = false
+                if not verified.has(str(bp)) and not got.has(key):
+                    if not claimed.has(key):
+                        canuse = true
+                    else:
+                        var cts = 0
+                        if ts.has(key):
+                            cts = int(ts[key])
+                        if now_ms() - cts > steal:
+                            canuse = true
+                if canuse:
                     claimed.set(key, widkey)
+                    ts.set(key, now_ms())
                     if str(claimed[key]) == widkey:
                         found = idx
                     idx = totalblocks
@@ -2724,13 +2743,29 @@ def pfd_bt_block_worker(peer, ctx, wid):
             outstanding += 1
             inflight.append(str(int(bl[0])) + ":" + str(int(bl[1])))
         if outstanding == 0:
-            break
+            var dn = 0
+            var di = 0
+            while di < int(ctx["np"]):
+                var dk = "p" + str(di)
+                if state.has(dk) and str(state[dk]) == "ok":
+                    dn += 1
+                di += 1
+            if dn >= int(ctx["np"]):
+                break
+            idle += 1
+            if idle >= 30:
+                break
+            sleep(steal)
+            continue
+        idle = 0
         var mm = pfd_bt_read_msg(fd)
         if mm["id"] == -1:
             var ii = 0
             while ii < len(inflight):
                 if claimed.has(inflight[ii]):
-                    claimed.remove(inflight[ii])
+                    var ck = inflight[ii]
+                    if ts.has(ck):
+                        ts.set(ck, 0)
                 ii += 1
             state.set("w" + str(wid), "done")
             tcp_close(fd)
@@ -2743,55 +2778,70 @@ def pfd_bt_block_worker(peer, ctx, wid):
             var mbeg = pfd_be32(pay, 4)
             var data = bytes_slice(pay, 8, bytes_len(pay))
             var pk = str(midx)
-            var ps2 = midx * piece_length
-            var tp2 = piece_length
-            if ps2 + tp2 > length:
-                tp2 = length - ps2
-            if not piecebuf.has(pk):
-                piecebuf.set(pk, pfd_zeros(tp2))
-                piecerecv.set(pk, 0)
-            piecebuf.set(pk, pfd_bytes_splice(bytes(piecebuf[pk]), mbeg, data))
-            piecerecv.set(pk, int(piecerecv[pk]) + bytes_len(data))
+            var bkey = pk + ":" + str(mbeg)
+            var dup = got.has(bkey)
             outstanding -= 1
-            var mk = pk + ":" + str(mbeg)
             var ni = []
             var dropped = false
             var ii2 = 0
             while ii2 < len(inflight):
-                if not dropped and inflight[ii2] == mk:
+                if not dropped and inflight[ii2] == bkey:
                     dropped = true
                 else:
                     ni.append(inflight[ii2])
                 ii2 += 1
             inflight = ni
-            if int(piecerecv[pk]) >= tp2 and not verified.has(pk):
-                var buf = bytes(piecebuf[pk])
-                var ph = to_lower(sha1(buf))
-                var exp = to_lower(bytes_to_hex(bytes_slice(pieces, midx * 20, midx * 20 + 20)))
-                if ph != exp:
-                    var rc = 0
-                    if retry.has(pk):
-                        rc = int(retry[pk])
-                    rc += 1
-                    retry.set(pk, rc)
-                    if rc >= 6:
-                        state.set("p" + pk, "err")
-                        state.set("w" + str(wid), "done")
-                        tcp_close(fd)
-                        return
-                    if piecebuf.has(pk):
-                        piecebuf.remove(pk)
+            if not dup:
+                var ps2 = midx * piece_length
+                var tp2 = piece_length
+                if ps2 + tp2 > length:
+                    tp2 = length - ps2
+                if not piecebuf.has(pk):
+                    piecebuf.set(pk, pfd_zeros(tp2))
                     piecerecv.set(pk, 0)
-                    var allk = claimed.keys()
-                    var kk = 0
-                    while kk < len(allk):
-                        if starts_with(str(allk[kk]), pk + ":"):
-                            claimed.remove(str(allk[kk]))
-                        kk += 1
-                else:
-                    verified.set(pk, true)
-                    write_bytes(pfd_join(tmpdir, "p" + pk), buf)
-                    state.set("p" + pk, "ok")
+                piecebuf.set(pk, pfd_bytes_splice(bytes(piecebuf[pk]), mbeg, data))
+                piecerecv.set(pk, int(piecerecv[pk]) + bytes_len(data))
+                got.set(bkey, true)
+                if rate > 0:
+                    rl.set("bytes", int(rl["bytes"]) + bytes_len(data))
+                    var target_ms = int(rl["bytes"]) * 1000 / rate
+                    var el = now_ms() - int(rl["start"])
+                    if el < target_ms:
+                        sleep(target_ms - el)
+                if int(piecerecv[pk]) >= tp2 and not verified.has(pk):
+                    var buf = bytes(piecebuf[pk])
+                    var ph = to_lower(sha1(buf))
+                    var exp = to_lower(bytes_to_hex(bytes_slice(pieces, midx * 20, midx * 20 + 20)))
+                    if ph != exp:
+                        var rc = 0
+                        if retry.has(pk):
+                            rc = int(retry[pk])
+                        rc += 1
+                        retry.set(pk, rc)
+                        if rc >= 6:
+                            state.set("p" + pk, "err")
+                            state.set("w" + str(wid), "done")
+                            tcp_close(fd)
+                            return
+                        if piecebuf.has(pk):
+                            piecebuf.remove(pk)
+                        piecerecv.set(pk, 0)
+                        var allk = claimed.keys()
+                        var kk = 0
+                        while kk < len(allk):
+                            if starts_with(str(allk[kk]), pk + ":"):
+                                claimed.remove(str(allk[kk]))
+                            kk += 1
+                        var gk = got.keys()
+                        var g2 = 0
+                        while g2 < len(gk):
+                            if starts_with(str(gk[g2]), pk + ":"):
+                                got.remove(str(gk[g2]))
+                            g2 += 1
+                    else:
+                        verified.set(pk, true)
+                        write_bytes(pfd_join(tmpdir, "p" + pk), buf)
+                        state.set("p" + pk, "ok")
     state.set("w" + str(wid), "done")
     tcp_close(fd)
 
@@ -2824,6 +2874,11 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     var verified = {}
     var state = {}
     var retry = {}
+    var ts = {}
+    var got = {}
+    var rlcur = {}
+    rlcur.set("start", now_ms())
+    rlcur.set("bytes", 0)
     var resumed = 0
     var i = 0
     while i < npieces:
@@ -2848,9 +2903,9 @@ def pfd_bt_download_blocks(peers, t, out, dir):
         i += 1
     if resumed > 0:
         print("resume: " + str(resumed) + "/" + str(npieces) + " pieces already present")
-    var K = len(peers)
-    if K > 4:
-        K = 4
+    var steer = PFD_BT_STEAL_MS
+    if steer <= 0:
+        steer = 5000
     var ctx = {}
     ctx.set("t", t)
     ctx.set("blocks", blocks)
@@ -2861,6 +2916,15 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     ctx.set("st", state)
     ctx.set("td", tmpdir)
     ctx.set("rt", retry)
+    ctx.set("ts", ts)
+    ctx.set("got", got)
+    ctx.set("rl", rlcur)
+    ctx.set("rate", PFD_BT_RATE)
+    ctx.set("steal", steer)
+    ctx.set("np", npieces)
+    var K = len(peers)
+    if K > 4:
+        K = 4
     var w = 0
     while w < K:
         spawn pfd_bt_block_worker(peers[w], ctx, w)
@@ -3482,6 +3546,14 @@ def main():
                 PFD_BT_ANNOUNCE = true
             elif t7 == "--dht-verbose":
                 PFD_BT_DHT_VERBOSE = true
+            elif t7 == "--steal-ms":
+                i7 += 1
+                if i7 < len(a):
+                    PFD_BT_STEAL_MS = int(a[i7])
+            elif t7 == "--max-rate":
+                i7 += 1
+                if i7 < len(a):
+                    PFD_BT_RATE = pfd_parse_size(a[i7])
             elif starts_with(t7, "-"):
                 print("warn: 忽略未知选项 " + t7)
             else:

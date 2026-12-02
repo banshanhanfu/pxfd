@@ -39,6 +39,7 @@
 - [x] M23 BT 块级全局调度（全局未领取块队列 + claim 认领，跨 peer 动态分配；快 peer 多领、慢 peer 少领）
 - [x] M24 BT 块级重试 + 断点续传（片 sha 不符→重置该片块认领重下，限 6 次；稳定临时目录按 info_hash，启动校验已有分片续传）
 - [x] M25 DHT announce_peer token 严格校验（不符回 KRPC error 203 且不存）+ peer 存储上限（每 info_hash ≤200，超限淘汰最旧）
+- [x] M26 BT 慢块抢占（claim 时间戳过期后空闲 peer 抢占重下，去重） + 全局限速（`--max-rate` 字节/秒，`--steal-ms`）
 
 ## 构建与运行
 
@@ -71,4 +72,4 @@ docs/           # 分析 + MVP 规格
 - **DHT 活跃性驱逐**：客户端一次性 lookup 不做主动探活剔除；**常驻 `pxfd dht-node`** 采用「last-seen TTL 被动淘汰」绕开 `udp_recv` 无超时（PX-010）——收到某节点的任何 KRPC 即刷新其 last-seen，维护任务定时清理超时节点；桶满时优先淘汰最旧（超 TTL）节点。
 - **DHT 加入/退出**：路由表为进程内临时表（一次性 CLI），退出即释放；非常驻节点，故无持久化/graceful leave。
 - **bt 的 PEX 为接收优先**：下载中解析对端 PEX 学习 peer；主动发送 PEX 主要在 magnet 流程中触发。
-- **慢 peer 的“已认领块”不被抢占**：块级调度让快 peer 动态多领块以缓解慢 peer，但 `tcp_recv` 无超时（同类 PX-010 限制），已发给慢 peer 的在途块无法超时回收/改派；未来可加「块超时重派」或「多 peer 冗余请求竞赛」。
+- **慢块抢占**：现采用「claim 时间戳 + 空闲 peer 抢占」——块被认领后记录时间，空闲 worker 对超过 `steal-ms`（默认 5000，`--steal-ms` 可调）仍未到的块**重复请求**（冗余竞赛），先到者写入、后者去重丢弃；无需 socket 超时即可抢占慢块。真正按连接超时回收仍未做（`tcp_recv` 超时与 EOF 不可区分，需 `tcp_recv_ex` 改造）。
