@@ -31,6 +31,7 @@
 - [x] M15 HLS 直播增量（`--live` 轮询、媒体序号去重、ENDLIST 结束、AES-128、`--live-secs` 上限）
 - [x] M16 BT 多文件种子（info.files，分文件落盘/自动建目录）+ 并发 request 流水线（每片多块一次性发请求提速）
 - [x] M17 DHT 真正 Kademlia（k-bucket 路由表 leading-zero 分桶 k=8 + XOR 距离排序迭代查找 + find_node 引导 bootstrap）
+- [x] M18 Magnet 链接（xt=urn:btih: → DHT 找 peer → BEP10 扩展握手 + BEP9 元数据交换 → 下载）
 
 ## 构建与运行
 

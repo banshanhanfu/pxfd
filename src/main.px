@@ -1674,13 +1674,7 @@ def pfd_url_enc_bytes(b):
         i += 1
     return out
 
-def pfd_bt_torrent(b):
-    var d = pfd_bt_dec(b, 0)[0]
-    var info = d["info"]
-    var ih = pfd_hex_to_bytes(sha1(pfd_bt_enc(info)))
-    var ann = ""
-    if d.has("announce"):
-        ann = bytes_to_str(d["announce"])
+def pfd_bt_from_info(info, ih, ann):
     var out = {"announce": ann, "info_hash": ih,
         "name": bytes_to_str(info["name"]), "piece_length": int(info["piece length"]),
         "pieces": info["pieces"], "is_single": info.has("length")}
@@ -1709,6 +1703,15 @@ def pfd_bt_torrent(b):
         out["length"] = total
         out["files"] = fl2
     return out
+
+def pfd_bt_torrent(b):
+    var d = pfd_bt_dec(b, 0)[0]
+    var info = d["info"]
+    var ih = pfd_hex_to_bytes(sha1(pfd_bt_enc(info)))
+    var ann = ""
+    if d.has("announce"):
+        ann = bytes_to_str(d["announce"])
+    return pfd_bt_from_info(info, ih, ann)
 
 def pfd_bt_peers(announce, ih, pid, length):
     var sep = "?"
@@ -2100,48 +2103,11 @@ def pfd_mkdirs(dirpath):
                 mkdir(cur)
         i += 1
 
-def pfd_cmd_bt(torrent_path, out, dir):
-    if torrent_path == "":
-        print("error: 缺少 .torrent 路径")
-        exit(1)
-    if not exists(torrent_path):
-        print("error: 文件不存在: " + torrent_path)
-        exit(1)
-    var b = read_bytes(torrent_path)
-    var t = pfd_bt_torrent(b)
-    var hdr = "torrent name=" + str(t["name"]) + " length=" + str(t["length"])
-    print(hdr + " piece_len=" + str(t["piece_length"]))
-    print("info_hash=" + str(bytes_to_hex(t["info_hash"])))
-    var hpid = sha1(str(now_ms()))
-    var pid = bytes("-PF0100-" + hpid[0:12])
-    var peers = []
-    if str(t["announce"]) != "" and not PFD_BT_DHT:
-        peers = pfd_bt_peers(str(t["announce"]), t["info_hash"], pid, int(t["length"]))
-    if len(peers) == 0 or PFD_BT_DHT:
-        print("DHT get_peers (multi-hop) ...")
-        var dp = pfd_dht_lookup(t["info_hash"])
-        var di = 0
-        while di < len(dp):
-            peers.append(dp[di])
-            di += 1
-    print("peers=" + str(len(peers)))
-    var i = 0
-    while i < len(peers):
-        print("  peer " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
-        i += 1
+def pfd_bt_download(fd, t, out, dir):
     var name = out
     if name == "":
         name = pfd_sanitize(str(t["name"]))
     var target = pfd_join(dir, name)
-    if len(peers) == 0:
-        print("error: tracker 无可用 peer")
-        exit(1)
-    var fd = tcp_connect(str(peers[0]["ip"]), int(peers[0]["port"]))
-    if not pfd_bt_handshake(fd, t["info_hash"], pid):
-        print("error: peer 握手失败")
-        tcp_close(fd)
-        exit(1)
-    print("handshake ok: " + str(peers[0]["ip"]) + ":" + str(peers[0]["port"]))
     pfd_bt_send_msg(fd, 2, bytes(""))
     var unchoked = false
     while true:
@@ -2212,6 +2178,192 @@ def pfd_cmd_bt(torrent_path, out, dir):
         pfd_dht_announce(t["info_hash"], 6881)
         print("DHT announce_peer sent to " + str(len(PFD_DHT_TOKENS)) + " nodes")
 
+def pfd_url_decode(s):
+    var out = ""
+    var t = str(s)
+    var i = 0
+    while i < len(t):
+        var c = t[i]
+        if c == "%" and i + 2 < len(t):
+            var hi = hex_to_int(t[i + 1:i + 2])
+            var lo = hex_to_int(t[i + 2:i + 3])
+            if hi != null and lo != null:
+                out = out + bytes_to_str(int_to_bytes(int(hi) * 16 + int(lo), 1))
+                i += 3
+            else:
+                out = out + c
+                i += 1
+        else:
+            out = out + c
+            i += 1
+    return out
+
+def pfd_magnet_parse(uri):
+    var u = str(uri)
+    var q = ""
+    var qi = pfd_find(u, "?")
+    if qi >= 0:
+        q = u[qi + 1:len(u)]
+    var res = {"info_hash": bytes(""), "name": "", "trackers": []}
+    var parts = split(q, "&")
+    for pp in parts:
+        var eq = pfd_find(pp, "=")
+        if eq > 0:
+            var k = pp[0:eq]
+            var v = pp[eq + 1:len(pp)]
+            if k == "xt":
+                if pfd_find(v, "urn:btih:") >= 0:
+                    var hi2 = v[9:len(v)]
+                    if len(hi2) == 40:
+                        res["info_hash"] = pfd_hex_to_bytes(hi2)
+            elif k == "dn":
+                res["name"] = pfd_url_decode(v)
+            elif k == "tr":
+                res["trackers"].append(pfd_url_decode(v))
+    return res
+
+def pfd_bt_get_metadata(fd, ih):
+    var my_meta_id = 1
+    var mm = {}
+    mm.set("ut_metadata", my_meta_id)
+    var m = {}
+    m.set("m", mm)
+    var hp = bytes_concat(int_to_bytes(0, 1), pfd_bt_enc(m))
+    pfd_bt_send_msg(fd, 20, hp)
+    var peer_ut = -1
+    var msize = -1
+    var got_hs = false
+    while not got_hs:
+        var msg = pfd_bt_read_msg(fd)
+        if msg["id"] == -1:
+            return {}
+        if msg["id"] == 20:
+            var pl = msg["payload"]
+            if bytes_len(pl) >= 1 and bytes_get(pl, 0) == 0:
+                var d = pfd_bt_dec(bytes_slice(pl, 1, bytes_len(pl)), 0)[0]
+                if type(d) == "dict":
+                    if d.has("m"):
+                        var mp = d["m"]
+                        if type(mp) == "dict" and mp.has("ut_metadata"):
+                            peer_ut = int(mp["ut_metadata"])
+                    if d.has("metadata_size"):
+                        msize = int(d["metadata_size"])
+                    got_hs = true
+    if peer_ut < 0 or msize <= 0:
+        return {}
+    var npc = (msize + 16383) // 16384
+    var buf = bytes("")
+    var pce = 0
+    while pce < npc:
+        var req = {}
+        req.set("msg_type", 0)
+        req.set("piece", pce)
+        var pl2 = bytes_concat(int_to_bytes(peer_ut, 1), pfd_bt_enc(req))
+        pfd_bt_send_msg(fd, 20, pl2)
+        var got = false
+        while not got:
+            var rmsg = pfd_bt_read_msg(fd)
+            if rmsg["id"] == -1:
+                return {}
+            if rmsg["id"] == 20:
+                var pp2 = rmsg["payload"]
+                if bytes_len(pp2) >= 1 and bytes_get(pp2, 0) == my_meta_id:
+                    var dv = pfd_bt_dec(bytes_slice(pp2, 1, bytes_len(pp2)), 0)
+                    var dd = dv[0]
+                    var epos = dv[1]
+                    if type(dd) == "dict" and dd.has("msg_type"):
+                        if int(dd["msg_type"]) == 1 and int(dd["piece"]) == pce:
+                            var raw = bytes_slice(pp2, 1 + epos, bytes_len(pp2))
+                            buf = bytes_concat(buf, raw)
+                            got = true
+                        elif int(dd["msg_type"]) == 2:
+                            return {}
+        pce += 1
+    if to_lower(sha1(buf)) != to_lower(bytes_to_hex(ih)):
+        print("error: 元数据 sha1 不等于 info_hash")
+        return {}
+    return pfd_bt_dec(buf, 0)[0]
+
+def pfd_cmd_magnet(uri, out, dir):
+    if uri == "":
+        print("error: 缺少 magnet")
+        exit(1)
+    var mg = pfd_magnet_parse(uri)
+    var ih = mg["info_hash"]
+    if bytes_len(ih) != 20:
+        print("error: 无法解析 btih（仅支持 40 位十六进制）")
+        exit(1)
+    print("MAGNET info_hash=" + str(bytes_to_hex(ih)))
+    var hpid = sha1(str(now_ms()))
+    var pid = bytes("-PF0100-" + hpid[0:12])
+    var peers = pfd_dht_lookup(ih)
+    if len(peers) == 0 and len(mg["trackers"]) > 0:
+        peers = pfd_bt_peers(str(mg["trackers"][0]), ih, pid, 0)
+    print("peers=" + str(len(peers)))
+    if len(peers) == 0:
+        print("error: 无可用 peer")
+        exit(1)
+    var info = {}
+    var fd = -1
+    var i = 0
+    while i < len(peers):
+        fd = tcp_connect(str(peers[i]["ip"]), int(peers[i]["port"]))
+        if pfd_bt_handshake(fd, ih, pid):
+            print("handshake ok: " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
+            info = pfd_bt_get_metadata(fd, ih)
+            if type(info) == "dict" and len(info) > 0:
+                break
+        tcp_close(fd)
+        fd = -1
+        i += 1
+    if fd < 0 or type(info) != "dict" or len(info) == 0:
+        print("error: 无法获取元数据（BEP9/10）")
+        exit(1)
+    var t = pfd_bt_from_info(info, ih, "")
+    var mh = "metadata ok: name=" + str(t["name"]) + " length=" + str(t["length"])
+    print(mh + " piece_len=" + str(t["piece_length"]))
+    pfd_bt_download(fd, t, out, dir)
+
+def pfd_cmd_bt(torrent_path, out, dir):
+    if torrent_path == "":
+        print("error: 缺少 .torrent 路径")
+        exit(1)
+    if not exists(torrent_path):
+        print("error: 文件不存在: " + torrent_path)
+        exit(1)
+    var b = read_bytes(torrent_path)
+    var t = pfd_bt_torrent(b)
+    var hdr = "torrent name=" + str(t["name"]) + " length=" + str(t["length"])
+    print(hdr + " piece_len=" + str(t["piece_length"]))
+    print("info_hash=" + str(bytes_to_hex(t["info_hash"])))
+    var hpid = sha1(str(now_ms()))
+    var pid = bytes("-PF0100-" + hpid[0:12])
+    var peers = []
+    if str(t["announce"]) != "" and not PFD_BT_DHT:
+        peers = pfd_bt_peers(str(t["announce"]), t["info_hash"], pid, int(t["length"]))
+    if len(peers) == 0 or PFD_BT_DHT:
+        print("DHT get_peers (multi-hop) ...")
+        var dp = pfd_dht_lookup(t["info_hash"])
+        var di = 0
+        while di < len(dp):
+            peers.append(dp[di])
+            di += 1
+    print("peers=" + str(len(peers)))
+    var i = 0
+    while i < len(peers):
+        print("  peer " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
+        i += 1
+    if len(peers) == 0:
+        print("error: tracker 无可用 peer")
+        exit(1)
+    var fd = tcp_connect(str(peers[0]["ip"]), int(peers[0]["port"]))
+    if not pfd_bt_handshake(fd, t["info_hash"], pid):
+        print("error: peer 握手失败")
+        tcp_close(fd)
+        exit(1)
+    print("handshake ok: " + str(peers[0]["ip"]) + ":" + str(peers[0]["port"]))
+    pfd_bt_download(fd, t, out, dir)
+
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
     print("用法: pxfd [-c 配置文件] <子命令> [参数]")
@@ -2221,6 +2373,7 @@ def pfd_usage():
     print("  pxfd metalink <file.meta4|URL> [-d 目录]   多源下载")
     print("  pxfd ftp <ftp://user:pass@host:port/path> [-o][-d]   FTP 下载")
     print("  pxfd bt <file.torrent> [-o][-d] [--dht] [--dht-node ip:port]  BitTorrent 下载")
+    print("  pxfd magnet <magnet:?xt=urn:btih:...> [-o][-d] [--dht-node ip:port]  Magnet 下载")
     print("  pxfd version / pxfd help")
     print("配置: key=value（默认 ~/.config/pxfd/pxfd.conf 或 ./pxfd.conf）；env 形如 PXFD_DIR")
 
@@ -2506,6 +2659,35 @@ def main():
                     tp = t7
             i7 += 1
         pfd_cmd_bt(tp, out, dir)
+        exit(0)
+    if sub == "magnet":
+        var uri = ""
+        var mout = ""
+        var mdir = pfd_eff(cfg, "dir", ".")
+        var i8 = 2
+        while i8 < len(a):
+            var t8 = a[i8]
+            if t8 == "-o" or t8 == "--out":
+                i8 += 1
+                if i8 < len(a):
+                    mout = a[i8]
+            elif t8 == "-d" or t8 == "--dir":
+                i8 += 1
+                if i8 < len(a):
+                    mdir = a[i8]
+            elif t8 == "--dht-node":
+                i8 += 1
+                if i8 < len(a):
+                    PFD_BT_NODES.append(a[i8])
+            elif t8 == "--dht-verbose":
+                PFD_BT_DHT_VERBOSE = true
+            elif starts_with(t8, "-"):
+                print("warn: 忽略未知选项 " + t8)
+            else:
+                if uri == "":
+                    uri = t8
+            i8 += 1
+        pfd_cmd_magnet(uri, mout, mdir)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()
