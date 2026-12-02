@@ -24,6 +24,9 @@ var PFD_DHT_RT = []
 var PFD_BT_DHT_VERBOSE = false
 var PFD_PEER_PEX_ID = -1
 var PFD_BT_PEX_PEERS = []
+var PFD_DHTN_RT = []
+var PFD_DHTN_PEERS = {}
+var PFD_DHTN_SECRET = bytes("")
 
 def pfd_find(s, sub):
     var n = len(s)
@@ -2668,6 +2671,205 @@ def pfd_cmd_bt(torrent_path, out, dir):
         pfd_dht_announce(t["info_hash"], 6881)
         print("DHT announce_peer sent to " + str(len(PFD_DHT_TOKENS)) + " nodes")
 
+def pfd_ip_port_compact(ip, port):
+    var out = bytes("")
+    var parts = split(str(ip), ".")
+    if len(parts) != 4:
+        return bytes("")
+    var i = 0
+    while i < 4:
+        out = bytes_concat(out, int_to_bytes(int(parts[i]), 1))
+        i += 1
+    out = bytes_concat(out, int_to_bytes(int(port) // 256, 1))
+    out = bytes_concat(out, int_to_bytes(int(port) % 256, 1))
+    return out
+
+def pfd_dhtn_add(nid, ip, port):
+    if bytes_len(nid) != 20:
+        return
+    var idx = pfd_lz(pfd_xor(PFD_DHT_ID, nid))
+    if idx > 159:
+        idx = 159
+    while len(PFD_DHTN_RT) <= idx:
+        PFD_DHTN_RT.append([])
+    var bucket = PFD_DHTN_RT[idx]
+    var i = 0
+    while i < len(bucket):
+        if str(bucket[i]["ip"]) == str(ip) and int(bucket[i]["port"]) == int(port):
+            bucket[i]["lastseen"] = now_ms()
+            bucket[i]["id"] = nid
+            return
+        i += 1
+    if len(bucket) < 8:
+        bucket.append({"id": nid, "ip": str(ip), "port": int(port), "lastseen": now_ms()})
+    else:
+        # 桶满：若最旧节点超 TTL 则淘汰换新，否则保留旧节点
+        var oldi = 0
+        var j = 0
+        while j < len(bucket):
+            if int(bucket[j]["lastseen"]) < int(bucket[oldi]["lastseen"]):
+                oldi = j
+            j += 1
+        if now_ms() - int(bucket[oldi]["lastseen"]) > 900000:
+            bucket[oldi] = {"id": nid, "ip": str(ip), "port": int(port), "lastseen": now_ms()}
+
+def pfd_dhtn_nodes():
+    var out = []
+    var i = 0
+    while i < len(PFD_DHTN_RT):
+        var b = PFD_DHTN_RT[i]
+        var j = 0
+        while j < len(b):
+            out.append(b[j])
+            j += 1
+        i += 1
+    return out
+
+def pfd_dhtn_closest(target, n):
+    var cand = pfd_dhtn_nodes()
+    var res = []
+    while len(res) < n and len(cand) > 0:
+        var bi = 0
+        var k = 1
+        while k < len(cand):
+            if pfd_xor_cmp(target, cand[k]["id"], cand[bi]["id"]) < 0:
+                bi = k
+            k += 1
+        res.append(cand[bi])
+        var nc = []
+        var m = 0
+        while m < len(cand):
+            if m != bi:
+                nc.append(cand[m])
+            m += 1
+        cand = nc
+    return res
+
+def pfd_dhtn_compact_closest(target, n):
+    var ls = pfd_dhtn_closest(target, n)
+    var out = bytes("")
+    var i = 0
+    while i < len(ls):
+        out = bytes_concat(out, bytes(ls[i]["id"]))
+        out = bytes_concat(out, pfd_ip_port_compact(str(ls[i]["ip"]), int(ls[i]["port"])))
+        i += 1
+    return out
+
+def pfd_dhtn_evict(ttl_ms):
+    var i = 0
+    while i < len(PFD_DHTN_RT):
+        var b = PFD_DHTN_RT[i]
+        var keep = []
+        var j = 0
+        while j < len(b):
+            if now_ms() - int(b[j]["lastseen"]) <= ttl_ms:
+                keep.append(b[j])
+            j += 1
+        PFD_DHTN_RT[i] = keep
+        i += 1
+
+def pfd_dhtn_token(ip):
+    var h = sha1(str(ip) + bytes_to_hex(PFD_DHTN_SECRET))
+    return pfd_hex_to_bytes(h[0:16])
+
+def pfd_dhtn_peers_add(ih, ip, port):
+    var key = bytes_to_hex(ih)
+    if not PFD_DHTN_PEERS.has(key):
+        PFD_DHTN_PEERS.set(key, [])
+    var lst = PFD_DHTN_PEERS[key]
+    var i = 0
+    while i < len(lst):
+        if str(lst[i]["ip"]) == str(ip) and int(lst[i]["port"]) == int(port):
+            return
+        i += 1
+    lst.append({"ip": str(ip), "port": int(port)})
+
+def pfd_dhtn_peers_get(ih):
+    var key = bytes_to_hex(ih)
+    if PFD_DHTN_PEERS.has(key):
+        return PFD_DHTN_PEERS[key]
+    return []
+
+def pfd_dhtn_handler(ip, port, data):
+    var d = pfd_bt_dec(bytes(data), 0)[0]
+    if type(d) != "dict":
+        return bytes("")
+    var t1 = bytes("")
+    if d.has("t"):
+        t1 = bytes(d["t"])
+    var y = ""
+    if d.has("y"):
+        y = bytes_to_str(d["y"])
+    var fromid = bytes("")
+    if d.has("a"):
+        var aa = d["a"]
+        if type(aa) == "dict" and aa.has("id"):
+            fromid = bytes(aa["id"])
+    if bytes_len(fromid) == 20:
+        pfd_dhtn_add(fromid, ip, port)
+    var resp = {}
+    resp.set("t", t1)
+    resp.set("y", bytes("r"))
+    var r = {}
+    r.set("id", PFD_DHT_ID)
+    if y == "q":
+        var q = ""
+        if d.has("q"):
+            q = bytes_to_str(d["q"])
+        if q == "ping":
+            0
+        elif q == "find_node":
+            var target = PFD_DHT_ID
+            if d.has("a") and type(d["a"]) == "dict" and d["a"].has("target"):
+                target = bytes(d["a"]["target"])
+            r.set("nodes", pfd_dhtn_compact_closest(target, 8))
+        elif q == "get_peers":
+            var ih = bytes("")
+            if d.has("a") and type(d["a"]) == "dict" and d["a"].has("info_hash"):
+                ih = bytes(d["a"]["info_hash"])
+            r.set("token", pfd_dhtn_token(ip))
+            var plist = pfd_dhtn_peers_get(ih)
+            if len(plist) > 0:
+                var vals = []
+                var vi = 0
+                while vi < len(plist):
+                    vals.append(pfd_ip_port_compact(str(plist[vi]["ip"]), int(plist[vi]["port"])))
+                    vi += 1
+                r.set("values", vals)
+            else:
+                r.set("nodes", pfd_dhtn_compact_closest(ih, 8))
+        elif q == "announce_peer":
+            var ih2 = bytes("")
+            if d.has("a") and type(d["a"]) == "dict" and d["a"].has("info_hash"):
+                ih2 = bytes(d["a"]["info_hash"])
+            var aprt = int(port)
+            if d.has("a") and type(d["a"]) == "dict" and d["a"].has("implied_port"):
+                if int(d["a"]["implied_port"]) == 1:
+                    aprt = int(port)
+                elif d["a"].has("port"):
+                    aprt = int(d["a"]["port"])
+            elif d.has("a") and type(d["a"]) == "dict" and d["a"].has("port"):
+                aprt = int(d["a"]["port"])
+            if bytes_len(ih2) == 20:
+                pfd_dhtn_peers_add(ih2, ip, aprt)
+    resp.set("r", r)
+    return pfd_bt_enc(resp)
+
+def pfd_dhtn_maintain(ttl_ms, interval_ms):
+    while true:
+        sleep(interval_ms)
+        pfd_dhtn_evict(ttl_ms)
+        var n = pfd_dhtn_nodes()
+        print("[dht-node] RT nodes=" + str(len(n)) + " buckets=" + str(len(PFD_DHTN_RT)))
+
+def pfd_cmd_dht_node(port, ttl_sec, maint_ms):
+    PFD_DHT_ID = pfd_node_id()
+    PFD_DHTN_SECRET = pfd_node_id()
+    var info = "DHT node on udp/" + str(port) + " id=" + bytes_to_hex(PFD_DHT_ID)
+    print(info + " ttl=" + str(ttl_sec) + "s")
+    spawn pfd_dhtn_maintain(ttl_sec * 1000, maint_ms)
+    udp_serve(port, pfd_dhtn_handler)
+
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
     print("用法: pxfd [-c 配置文件] <子命令> [参数]")
@@ -2678,6 +2880,7 @@ def pfd_usage():
     print("  pxfd ftp <ftp://user:pass@host:port/path> [-o][-d]   FTP 下载")
     print("  pxfd bt <file.torrent> [-o][-d] [--dht] [--dht-node ip:port]  BitTorrent 下载")
     print("  pxfd magnet <magnet:?xt=urn:btih:...> [-o][-d] [--dht-node ip:port]  Magnet 下载")
+    print("  pxfd dht-node [--port 6881] [--ttl 900] [--maint-ms 30000]   常驻 DHT 节点")
     print("  pxfd version / pxfd help")
     print("配置: key=value（默认 ~/.config/pxfd/pxfd.conf 或 ./pxfd.conf）；env 形如 PXFD_DIR")
 
@@ -2992,6 +3195,28 @@ def main():
                     uri = t8
             i8 += 1
         pfd_cmd_magnet(uri, mout, mdir)
+        exit(0)
+    if sub == "dht-node":
+        var dport = 6881
+        var dttl = 900
+        var dmaint = 30000
+        var i9 = 2
+        while i9 < len(a):
+            var t9 = a[i9]
+            if t9 == "--port":
+                i9 += 1
+                if i9 < len(a):
+                    dport = int(a[i9])
+            elif t9 == "--ttl":
+                i9 += 1
+                if i9 < len(a):
+                    dttl = int(a[i9])
+            elif t9 == "--maint-ms":
+                i9 += 1
+                if i9 < len(a):
+                    dmaint = int(a[i9])
+            i9 += 1
+        pfd_cmd_dht_node(dport, dttl, dmaint)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()

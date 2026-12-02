@@ -34,6 +34,7 @@
 - [x] M18 Magnet 链接（xt=urn:btih: → DHT 找 peer → BEP10 扩展握手 + BEP9 元数据交换 → 下载）
 - [x] M19 PEX（BEP11，ut_pex 收发 added/dropped）+ DHT 桶刷新（find_node 随机目标填充路由表）
 - [x] M20 BT 多 peer 并行 + 跨片滑动窗口（分片按 peer 分区、每 peer 窗口 W=32 跨片流水请求、临时分片文件汇聚校验）
+- [x] M21 常驻 DHT 节点（udp_serve 提供 ping/find_node/get_peers/announce_peer；桶满淘汰旧节点；last-seen TTL 定时踢旧，spawn 维护）
 
 ## 构建与运行
 
@@ -63,6 +64,6 @@ docs/           # 分析 + MVP 规格
 
 ## 已知限制 / 暂缓（诚实记录）
 - **uTP（BEP29）暂缓**：uTP 是带 LEDBAT 拥塞控制、可靠重传/选择性 ACK 的完整 UDP 传输层，工作量大；且本沙箱无法用真实 uTP 对端验证，做“自洽 mock 版”不等于可互通。故先不实现，保留在计划中。
-- **DHT 活跃性驱逐受限**：`udp_recv` 阻塞且无超时（PX-010），无法对无响应节点做 ping 探活并按超时剔除；当前仅做「加入」侧（bootstrap + 桶刷新填充），不做「按活跃度剔除」。
+- **DHT 活跃性驱逐**：客户端一次性 lookup 不做主动探活剔除；**常驻 `pxfd dht-node`** 采用「last-seen TTL 被动淘汰」绕开 `udp_recv` 无超时（PX-010）——收到某节点的任何 KRPC 即刷新其 last-seen，维护任务定时清理超时节点；桶满时优先淘汰最旧（超 TTL）节点。
 - **DHT 加入/退出**：路由表为进程内临时表（一次性 CLI），退出即释放；非常驻节点，故无持久化/graceful leave。
 - **bt 的 PEX 为接收优先**：下载中解析对端 PEX 学习 peer；主动发送 PEX 主要在 magnet 流程中触发。
