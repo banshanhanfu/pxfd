@@ -36,6 +36,7 @@
 - [x] M20 BT 多 peer 并行 + 跨片滑动窗口（分片按 peer 分区、每 peer 窗口 W=32 跨片流水请求、临时分片文件汇聚校验）
 - [x] M21 常驻 DHT 节点（udp_serve 提供 ping/find_node/get_peers/announce_peer；桶满淘汰旧节点；last-seen TTL 定时踢旧，spawn 维护）
 - [x] M22 Magnet 支持 base32 btih（32 字符 base32 → 20 字节 info_hash，`pfd_base32_decode`）
+- [x] M23 BT 块级全局调度（全局未领取块队列 + claim 认领，跨 peer 动态分配；快 peer 多领、慢 peer 少领）
 
 ## 构建与运行
 
@@ -68,3 +69,4 @@ docs/           # 分析 + MVP 规格
 - **DHT 活跃性驱逐**：客户端一次性 lookup 不做主动探活剔除；**常驻 `pxfd dht-node`** 采用「last-seen TTL 被动淘汰」绕开 `udp_recv` 无超时（PX-010）——收到某节点的任何 KRPC 即刷新其 last-seen，维护任务定时清理超时节点；桶满时优先淘汰最旧（超 TTL）节点。
 - **DHT 加入/退出**：路由表为进程内临时表（一次性 CLI），退出即释放；非常驻节点，故无持久化/graceful leave。
 - **bt 的 PEX 为接收优先**：下载中解析对端 PEX 学习 peer；主动发送 PEX 主要在 magnet 流程中触发。
+- **慢 peer 的“已认领块”不被抢占**：块级调度让快 peer 动态多领块以缓解慢 peer，但 `tcp_recv` 无超时（同类 PX-010 限制），已发给慢 peer 的在途块无法超时回收/改派；未来可加「块超时重派」或「多 peer 冗余请求竞赛」。
