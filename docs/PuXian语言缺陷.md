@@ -18,4 +18,6 @@
 
 | PX-009 | 能力缺口 | **无 SSH/SFTP 内建**（无 `ssh_connect`/`sftp_*` 等，仅 `tcp_*`/`tls_*`） | 无法实现 SFTP 客户端 | pxfd SFTP 无法落地 | 需运行时提供 SSH 栈或引入 libssh2，否则 SFTP 只能外部工具 |
 
+| PX-010 | 能力缺口 | `udp_recv(sock,maxlen)` **阻塞且无超时/无 select**；对无响应节点会一直等 | DHT 查询无响应节点会卡住 | pxfd DHT 对 mock 可用；真实弱网需谨慎 | 建议 udp 增加 recv 超时或 udp_opt |
+
 > 备注（非缺陷，workaround 要点）：`bytes_len(bytes(s))` 取字节数（`len(s)` 是字符数，二进制要用 bytes）；`write_at(path, offset, content)` 支持偏移写、文件不存在自动创建；`http_request` 返回体二进制安全（`bytes(body)` 保真）；整数整除用 `//`。
