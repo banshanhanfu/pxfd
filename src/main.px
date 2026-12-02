@@ -2674,32 +2674,35 @@ def pfd_bt_block_worker(peer, ctx, wid):
     var verified = ctx["vf"]
     var state = ctx["st"]
     var tmpdir = ctx["td"]
+    var retry = ctx["rt"]
     var piece_length = int(t["piece_length"])
     var length = int(t["length"])
     var pieces = t["pieces"]
+    var widkey = "w" + str(wid)
     var fd = tcp_connect(str(peer["ip"]), int(peer["port"]))
     var pid = bytes("-PF0100-" + sha1(str(now_ms()) + str(random_int(1000000)) + str(wid))[0:12])
     if not pfd_bt_handshake(fd, t["info_hash"], pid):
+        state.set("w" + str(wid), "done")
         tcp_close(fd)
         return
     pfd_bt_ext_greet(fd)
     pfd_bt_send_msg(fd, 2, bytes(""))
     var unchoked = false
     while true:
-        var mm0 = pfd_bt_read_msg(fd)
-        if mm0["id"] == -1:
+        var m0 = pfd_bt_read_msg(fd)
+        if m0["id"] == -1:
             break
-        if mm0["id"] == 1:
+        if m0["id"] == 1:
             unchoked = true
             break
     if not unchoked:
+        state.set("w" + str(wid), "done")
         tcp_close(fd)
         return
     var outstanding = 0
     var W = 16
     var inflight = []
     var totalblocks = len(blocks)
-    var widkey = "w" + str(wid)
     while true:
         while outstanding < W:
             var found = -1
@@ -2729,6 +2732,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
                 if claimed.has(inflight[ii]):
                     claimed.remove(inflight[ii])
                 ii += 1
+            state.set("w" + str(wid), "done")
             tcp_close(fd)
             return
         if mm["id"] == 20:
@@ -2765,12 +2769,30 @@ def pfd_bt_block_worker(peer, ctx, wid):
                 var ph = to_lower(sha1(buf))
                 var exp = to_lower(bytes_to_hex(bytes_slice(pieces, midx * 20, midx * 20 + 20)))
                 if ph != exp:
-                    state.set("p" + pk, "err")
-                    tcp_close(fd)
-                    return
-                verified.set(pk, true)
-                write_bytes(pfd_join(tmpdir, "p" + pk), buf)
-                state.set("p" + pk, "ok")
+                    var rc = 0
+                    if retry.has(pk):
+                        rc = int(retry[pk])
+                    rc += 1
+                    retry.set(pk, rc)
+                    if rc >= 6:
+                        state.set("p" + pk, "err")
+                        state.set("w" + str(wid), "done")
+                        tcp_close(fd)
+                        return
+                    if piecebuf.has(pk):
+                        piecebuf.remove(pk)
+                    piecerecv.set(pk, 0)
+                    var allk = claimed.keys()
+                    var kk = 0
+                    while kk < len(allk):
+                        if starts_with(str(allk[kk]), pk + ":"):
+                            claimed.remove(str(allk[kk]))
+                        kk += 1
+                else:
+                    verified.set(pk, true)
+                    write_bytes(pfd_join(tmpdir, "p" + pk), buf)
+                    state.set("p" + pk, "ok")
+    state.set("w" + str(wid), "done")
     tcp_close(fd)
 
 def pfd_bt_download_blocks(peers, t, out, dir):
@@ -2793,13 +2815,39 @@ def pfd_bt_download_blocks(peers, t, out, dir):
             blocks.append([p, b, rl])
             b += rl
         p += 1
-    var tmpdir = pfd_join(dir, ".pxfd-btb-" + str(now_ms()))
+    var ihhex = bytes_to_hex(t["info_hash"])
+    var tmpdir = pfd_join(dir, ".pxfd-bt-" + ihhex)
     pfd_mkdirs(tmpdir)
     var claimed = {}
     var piecebuf = {}
     var piecerecv = {}
     var verified = {}
     var state = {}
+    var retry = {}
+    var resumed = 0
+    var i = 0
+    while i < npieces:
+        var pp = pfd_join(tmpdir, "p" + str(i))
+        if exists(pp):
+            var ps3 = i * piece_length
+            var tp3 = piece_length
+            if ps3 + tp3 > length:
+                tp3 = length - ps3
+            var sz = int(file_size(pp))
+            if sz == tp3:
+                var ph3 = to_lower(sha1(read_bytes(pp)))
+                var ex3 = to_lower(bytes_to_hex(bytes_slice(t["pieces"], i * 20, i * 20 + 20)))
+                if ph3 == ex3:
+                    verified.set(str(i), true)
+                    state.set("p" + str(i), "ok")
+                    resumed += 1
+                else:
+                    os_remove_all(pp)
+            else:
+                os_remove_all(pp)
+        i += 1
+    if resumed > 0:
+        print("resume: " + str(resumed) + "/" + str(npieces) + " pieces already present")
     var K = len(peers)
     if K > 4:
         K = 4
@@ -2812,6 +2860,7 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     ctx.set("vf", verified)
     ctx.set("st", state)
     ctx.set("td", tmpdir)
+    ctx.set("rt", retry)
     var w = 0
     while w < K:
         spawn pfd_bt_block_worker(peers[w], ctx, w)
@@ -2819,21 +2868,30 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     while true:
         var okc = 0
         var errf = false
-        var i = 0
-        while i < npieces:
-            var key = "p" + str(i)
+        var i2 = 0
+        while i2 < npieces:
+            var key = "p" + str(i2)
             if state.has(key):
                 var v = str(state[key])
                 if v == "ok":
                     okc += 1
                 elif v == "err":
                     errf = true
-            i += 1
+            i2 += 1
+        var wdone = 0
+        var ww = 0
+        while ww < K:
+            if state.has("w" + str(ww)):
+                wdone += 1
+            ww += 1
         if errf:
-            print("error: BT 块调度下载失败（sha 不符）")
+            print("error: BT 块调度下载失败（sha 重试超限）")
             exit(1)
         if okc >= npieces:
             break
+        if wdone >= K:
+            print("error: 所有 peer 结束但仍有分片未完成")
+            exit(1)
         sleep(150)
     var filebytes = bytes("")
     var pi = 0
