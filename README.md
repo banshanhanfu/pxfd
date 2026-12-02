@@ -22,7 +22,9 @@
 - [x] M8 DASH 点播（SegmentTemplate `$Number$`/`$RepresentationID$`、最高带宽 Representation、init+分片拼接）
 - [x] M9 Metalink（xml_parse 解析 mirrors+sha-256，按 priority 多源择优，失败自动换源）
 - [x] M10 FTP 下载（PASV/RETR，明文）
-- [ ] SFTP（PuXian 无 SSH 内建，缺口 PX-009）/ BitTorrent
+- [ ] SFTP（PuXian 无 SSH 内建，缺口 PX-009）
+- [x] M11a BitTorrent 基础：bencode 编解码 + .torrent 解析 + info_hash + HTTP tracker announce
+- [ ] M11b BitTorrent peer wire 下载 + 分块 sha1 校验（单文件）
 
 ## 构建与运行
 
