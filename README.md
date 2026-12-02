@@ -33,6 +33,7 @@
 - [x] M17 DHT 真正 Kademlia（k-bucket 路由表 leading-zero 分桶 k=8 + XOR 距离排序迭代查找 + find_node 引导 bootstrap）
 - [x] M18 Magnet 链接（xt=urn:btih: → DHT 找 peer → BEP10 扩展握手 + BEP9 元数据交换 → 下载）
 - [x] M19 PEX（BEP11，ut_pex 收发 added/dropped）+ DHT 桶刷新（find_node 随机目标填充路由表）
+- [x] M20 BT 多 peer 并行 + 跨片滑动窗口（分片按 peer 分区、每 peer 窗口 W=32 跨片流水请求、临时分片文件汇聚校验）
 
 ## 构建与运行
 

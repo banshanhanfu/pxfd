@@ -2429,7 +2429,206 @@ def pfd_cmd_magnet(uri, out, dir):
     var t = pfd_bt_from_info(info, ih, "")
     var mh = "metadata ok: name=" + str(t["name"]) + " length=" + str(t["length"])
     print(mh + " piece_len=" + str(t["piece_length"]))
-    pfd_bt_download(fd, t, out, dir)
+    tcp_close(fd)
+    var allp = []
+    var ai = 0
+    while ai < len(peers):
+        allp.append(peers[ai])
+        ai += 1
+    ai = 0
+    while ai < len(PFD_BT_PEX_PEERS):
+        allp.append(PFD_BT_PEX_PEERS[ai])
+        ai += 1
+    pfd_bt_download_peers(allp, t, out, dir)
+
+def pfd_bt_send_req(fd, idx, begin, length):
+    var req = bytes_concat(int_to_bytes(idx, 4), int_to_bytes(begin, 4))
+    req = bytes_concat(req, int_to_bytes(length, 4))
+    pfd_bt_send_msg(fd, 6, req)
+
+def pfd_bt_mark_err(state, start, end):
+    var p = start
+    while p < end:
+        state.set("p" + str(p), "err")
+        p += 1
+
+def pfd_bt_worker(peer, t, start, end, tmpdir, state):
+    var piece_length = int(t["piece_length"])
+    var length = int(t["length"])
+    var pieces = t["pieces"]
+    var block = 16384
+    var fd = tcp_connect(str(peer["ip"]), int(peer["port"]))
+    var pid = bytes("-PF0100-" + sha1(str(now_ms()) + str(random_int(1000000)))[0:12])
+    if not pfd_bt_handshake(fd, t["info_hash"], pid):
+        pfd_bt_mark_err(state, start, end)
+        tcp_close(fd)
+        return
+    pfd_bt_ext_greet(fd)
+    pfd_bt_send_msg(fd, 2, bytes(""))
+    var unchoked = false
+    while true:
+        var m = pfd_bt_read_msg(fd)
+        if m["id"] == -1:
+            break
+        if m["id"] == 1:
+            unchoked = true
+            break
+    if not unchoked:
+        pfd_bt_mark_err(state, start, end)
+        tcp_close(fd)
+        return
+    var blocks = []
+    var p = start
+    while p < end:
+        var pstart = p * piece_length
+        var thisplen = piece_length
+        if pstart + thisplen > length:
+            thisplen = length - pstart
+        var b = 0
+        while b < thisplen:
+            var reql = block
+            if b + reql > thisplen:
+                reql = thisplen - b
+            blocks.append([p, b, reql])
+            b += reql
+        p += 1
+    var bufs = {}
+    var recvmap = {}
+    var verified = {}
+    var totalblocks = len(blocks)
+    var outstanding = 0
+    var nexti = 0
+    var W = 32
+    var completed = 0
+    while nexti < totalblocks and outstanding < W:
+        var bl = blocks[nexti]
+        pfd_bt_send_req(fd, int(bl[0]), int(bl[1]), int(bl[2]))
+        nexti += 1
+        outstanding += 1
+    while completed < totalblocks:
+        var mm = pfd_bt_read_msg(fd)
+        if mm["id"] == -1:
+            pfd_bt_mark_err(state, start, end)
+            tcp_close(fd)
+            return
+        if mm["id"] == 20:
+            continue
+        if mm["id"] == 7:
+            var pay = mm["payload"]
+            var midx = pfd_be32(pay, 0)
+            var mbeg = pfd_be32(pay, 4)
+            var dbytes = bytes_slice(pay, 8, bytes_len(pay))
+            var key = str(midx)
+            var ps2 = midx * piece_length
+            var tp2 = piece_length
+            if ps2 + tp2 > length:
+                tp2 = length - ps2
+            if not bufs.has(key):
+                bufs.set(key, pfd_zeros(tp2))
+                recvmap.set(key, 0)
+            bufs.set(key, pfd_bytes_splice(bytes(bufs[key]), mbeg, dbytes))
+            recvmap.set(key, int(recvmap[key]) + bytes_len(dbytes))
+            completed += 1
+            outstanding -= 1
+            if int(recvmap[key]) >= tp2 and not verified.has(key):
+                var buf = bytes(bufs[key])
+                var ph = to_lower(sha1(buf))
+                var exp = to_lower(bytes_to_hex(bytes_slice(pieces, midx * 20, midx * 20 + 20)))
+                if ph != exp:
+                    pfd_bt_mark_err(state, start, end)
+                    tcp_close(fd)
+                    return
+                verified.set(key, true)
+                write_bytes(pfd_join(tmpdir, "p" + str(midx)), buf)
+                state.set("p" + key, "ok")
+            if nexti < totalblocks:
+                var bl2 = blocks[nexti]
+                pfd_bt_send_req(fd, int(bl2[0]), int(bl2[1]), int(bl2[2]))
+                nexti += 1
+                outstanding += 1
+    tcp_close(fd)
+
+def pfd_bt_download_peers(peers, t, out, dir):
+    var piece_length = int(t["piece_length"])
+    var length = int(t["length"])
+    var npieces = (length + piece_length - 1) // piece_length
+    var tmpdir = pfd_join(dir, ".pxfd-bt-" + str(now_ms()))
+    pfd_mkdirs(tmpdir)
+    var state = {}
+    var K = len(peers)
+    if K > 4:
+        K = 4
+    var w = 0
+    while w < K:
+        var start = w * npieces // K
+        var end = (w + 1) * npieces // K
+        if end > start:
+            spawn pfd_bt_worker(peers[w], t, start, end, tmpdir, state)
+        w += 1
+    while true:
+        var okc = 0
+        var errf = false
+        var i = 0
+        while i < npieces:
+            var key = "p" + str(i)
+            if state.has(key):
+                var v = str(state[key])
+                if v == "ok":
+                    okc += 1
+                elif v == "err":
+                    errf = true
+            i += 1
+        if errf:
+            print("error: BT 部分分片下载失败（peer 错误）")
+            exit(1)
+        if okc >= npieces:
+            break
+        sleep(200)
+    var filebytes = bytes("")
+    var pi = 0
+    while pi < npieces:
+        filebytes = bytes_concat(filebytes, read_bytes(pfd_join(tmpdir, "p" + str(pi))))
+        pi += 1
+    os_remove_all(tmpdir)
+    if bytes_len(filebytes) != length:
+        print("error: 大小不符 " + str(bytes_len(filebytes)) + "/" + str(length))
+        exit(1)
+    var name = out
+    if name == "":
+        name = pfd_sanitize(str(t["name"]))
+    var target = pfd_join(dir, name)
+    if t["is_single"]:
+        write_bytes(target, filebytes)
+        var summ = "saved " + target + " (" + str(bytes_len(filebytes)) + " bytes, "
+        print(summ + str(npieces) + " pieces/" + str(K) + " peers, sha1 ok)")
+    else:
+        var base = pfd_join(dir, pfd_sanitize(str(t["name"])))
+        var files = t["files"]
+        var fo = 0
+        var fi = 0
+        while fi < len(files):
+            var fe = files[fi]
+            var comps = fe["path"]
+            var rel = ""
+            var ci = 0
+            while ci < len(comps):
+                var cc = pfd_sanitize(str(comps[ci]))
+                if rel == "":
+                    rel = cc
+                else:
+                    rel = rel + "/" + cc
+                ci += 1
+            var fpath = pfd_join(base, rel)
+            pfd_mkdirs(pfd_dirname(fpath))
+            var flen = int(fe["length"])
+            write_bytes(fpath, bytes_slice(filebytes, fo, fo + flen))
+            fo = fo + flen
+            print("  wrote " + fpath + " (" + str(flen) + " bytes)")
+            fi += 1
+        var msum = "saved " + base + " (" + str(len(files)) + " files, "
+        print(msum + str(bytes_len(filebytes)) + " bytes, sha1 ok)")
+    if len(PFD_BT_PEX_PEERS) > 0:
+        print("PEX peers learned: " + str(len(PFD_BT_PEX_PEERS)))
 
 def pfd_cmd_bt(torrent_path, out, dir):
     if torrent_path == "":
@@ -2463,14 +2662,11 @@ def pfd_cmd_bt(torrent_path, out, dir):
     if len(peers) == 0:
         print("error: tracker 无可用 peer")
         exit(1)
-    var fd = tcp_connect(str(peers[0]["ip"]), int(peers[0]["port"]))
-    if not pfd_bt_handshake(fd, t["info_hash"], pid):
-        print("error: peer 握手失败")
-        tcp_close(fd)
-        exit(1)
-    print("handshake ok: " + str(peers[0]["ip"]) + ":" + str(peers[0]["port"]))
-    pfd_bt_ext_greet(fd)
-    pfd_bt_download(fd, t, out, dir)
+    print("multi-peer download: " + str(len(peers)) + " peers")
+    pfd_bt_download_peers(peers, t, out, dir)
+    if PFD_BT_DHT and PFD_BT_ANNOUNCE:
+        pfd_dht_announce(t["info_hash"], 6881)
+        print("DHT announce_peer sent to " + str(len(PFD_DHT_TOKENS)) + " nodes")
 
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
