@@ -1584,6 +1584,53 @@ def pfd_bt_peers(announce, ih, pid, length):
                 peers.append({"ip": bytes_to_str(pd["ip"]), "port": int(pd["port"])})
     return peers
 
+def pfd_be32(b, off):
+    var a = bytes_get(b, off) * 16777216 + bytes_get(b, off + 1) * 65536
+    return a + bytes_get(b, off + 2) * 256 + bytes_get(b, off + 3)
+
+def pfd_tcp_readn(fd, n):
+    var buf = bytes("")
+    while bytes_len(buf) < n:
+        var c = tcp_recv(fd, n - bytes_len(buf))
+        if len(c) == 0:
+            return buf
+        buf = bytes_concat(buf, bytes(c))
+    return buf
+
+def pfd_bt_handshake(fd, ih, pid):
+    var p = int_to_bytes(19, 1)
+    p = bytes_concat(p, bytes("BitTorrent protocol"))
+    p = bytes_concat(p, int_to_bytes(0, 8))
+    p = bytes_concat(p, ih)
+    p = bytes_concat(p, pid)
+    tcp_send(fd, p)
+    var resp = pfd_tcp_readn(fd, 68)
+    if bytes_len(resp) < 68:
+        return false
+    if bytes_get(resp, 0) != 19:
+        return false
+    var r_ih = bytes_slice(resp, 28, 48)
+    if bytes_to_hex(r_ih) != bytes_to_hex(ih):
+        return false
+    return true
+
+def pfd_bt_send_msg(fd, id, payload):
+    var body = bytes_concat(int_to_bytes(id, 1), payload)
+    var msg = bytes_concat(int_to_bytes(bytes_len(body), 4), body)
+    tcp_send(fd, msg)
+
+def pfd_bt_read_msg(fd):
+    var lb = pfd_tcp_readn(fd, 4)
+    if bytes_len(lb) < 4:
+        return {"id": -1, "payload": bytes("")}
+    var ln = pfd_be32(lb, 0)
+    if ln == 0:
+        return {"id": -2, "payload": bytes("")}
+    var body = pfd_tcp_readn(fd, ln)
+    if bytes_len(body) < ln:
+        return {"id": -1, "payload": bytes("")}
+    return {"id": bytes_get(body, 0), "payload": bytes_slice(body, 1, ln)}
+
 def pfd_cmd_bt(torrent_path, out, dir):
     if torrent_path == "":
         print("error: 缺少 .torrent 路径")
@@ -1611,7 +1658,78 @@ def pfd_cmd_bt(torrent_path, out, dir):
     if name == "":
         name = pfd_sanitize(str(t["name"]))
     var target = pfd_join(dir, name)
-    print("target=" + target + "  (M11a 仅解析+announce；peer wire 下载在 M11b)")
+    if len(peers) == 0:
+        print("error: tracker 无可用 peer")
+        exit(1)
+    var fd = tcp_connect(str(peers[0]["ip"]), int(peers[0]["port"]))
+    if not pfd_bt_handshake(fd, t["info_hash"], pid):
+        print("error: peer 握手失败")
+        tcp_close(fd)
+        exit(1)
+    print("handshake ok: " + str(peers[0]["ip"]) + ":" + str(peers[0]["port"]))
+    pfd_bt_send_msg(fd, 2, bytes(""))
+    var unchoked = false
+    while true:
+        var m = pfd_bt_read_msg(fd)
+        if m["id"] == -1:
+            print("error: peer 提前断开")
+            tcp_close(fd)
+            exit(1)
+        if m["id"] == 1:
+            unchoked = true
+            break
+    var piece_length = int(t["piece_length"])
+    var length = int(t["length"])
+    var pieces = t["pieces"]
+    var npieces = (length + piece_length - 1) // piece_length
+    var block = 16384
+    var filebytes = bytes("")
+    var pi = 0
+    while pi < npieces:
+        var pstart = pi * piece_length
+        var thisplen = piece_length
+        if pstart + thisplen > length:
+            thisplen = length - pstart
+        var pbuf = bytes("")
+        var begin = 0
+        while begin < thisplen:
+            var reql = block
+            if begin + reql > thisplen:
+                reql = thisplen - begin
+            var req = bytes_concat(int_to_bytes(pi, 4), int_to_bytes(begin, 4))
+            req = bytes_concat(req, int_to_bytes(reql, 4))
+            pfd_bt_send_msg(fd, 6, req)
+            var got = false
+            while not got:
+                var mm = pfd_bt_read_msg(fd)
+                if mm["id"] == -1:
+                    print("error: peer 断开(分片 " + str(pi) + ")")
+                    tcp_close(fd)
+                    exit(1)
+                if mm["id"] == 7:
+                    var pay = mm["payload"]
+                    var midx = pfd_be32(pay, 0)
+                    var mbeg = pfd_be32(pay, 4)
+                    var dbytes = bytes_slice(pay, 8, bytes_len(pay))
+                    if midx == pi and mbeg == begin:
+                        pbuf = bytes_concat(pbuf, dbytes)
+                        begin = begin + bytes_len(dbytes)
+                        got = true
+        var ph = to_lower(sha1(pbuf))
+        var exp = to_lower(bytes_to_hex(bytes_slice(pieces, pi * 20, pi * 20 + 20)))
+        if ph != exp:
+            print("error: 分片 " + str(pi) + " sha1 校验失败")
+            tcp_close(fd)
+            exit(1)
+        filebytes = bytes_concat(filebytes, pbuf)
+        pi += 1
+    tcp_close(fd)
+    if bytes_len(filebytes) != length:
+        print("error: 大小不符 " + str(bytes_len(filebytes)) + "/" + str(length))
+        exit(1)
+    write_bytes(target, filebytes)
+    var summ = "saved " + target + " (" + str(bytes_len(filebytes)) + " bytes, "
+    print(summ + str(npieces) + " pieces, sha1 ok)")
 
 def pfd_usage():
     print("pxfd 0.1.0 (PuXian Files Download)")
