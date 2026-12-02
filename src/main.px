@@ -29,6 +29,7 @@ var PFD_DHTN_PEERS = {}
 var PFD_DHTN_SECRET = bytes("")
 var PFD_BT_STEAL_MS = 0
 var PFD_BT_RATE = 0
+var PFD_BT_TIMEOUT = 15000
 var PFD_GLOBAL_OPTS = {}
 PFD_GLOBAL_OPTS.set("dir", ".")
 PFD_GLOBAL_OPTS.set("max-concurrent-downloads", "5")
@@ -2790,6 +2791,39 @@ def pfd_bt_download_peers(peers, t, out, dir):
     if len(PFD_BT_PEX_PEERS) > 0:
         print("PEX peers learned: " + str(len(PFD_BT_PEX_PEERS)))
 
+def pfd_tcp_set_timeout(fd, ms):
+    var o = {}
+    o.set("read_timeout_ms", ms)
+    o.set("nodelay", true)
+    tcp_opt(fd, o)
+
+def pfd_readn_ex(fd, n):
+    var buf = bytes("")
+    while bytes_len(buf) < n:
+        var r = tcp_recv_ex(fd, n - bytes_len(buf))
+        if r["timeout"]:
+            return {"data": buf, "status": "timeout"}
+        if not r["ok"]:
+            return {"data": buf, "status": "err"}
+        if int(r["n"]) == 0:
+            return {"data": buf, "status": "eof"}
+        buf = bytes_concat(buf, bytes(r["data"]))
+    return {"data": buf, "status": "ok"}
+
+def pfd_bt_read_msg_ex(fd):
+    var lr = pfd_readn_ex(fd, 4)
+    if str(lr["status"]) != "ok":
+        return {"id": -1, "payload": bytes(""), "status": str(lr["status"])}
+    var lb = bytes(lr["data"])
+    var ln = pfd_be32(lb, 0)
+    if ln == 0:
+        return {"id": -2, "payload": bytes(""), "status": "ok"}
+    var br = pfd_readn_ex(fd, ln)
+    if str(br["status"]) != "ok":
+        return {"id": -1, "payload": bytes(""), "status": str(br["status"])}
+    var body = bytes(br["data"])
+    return {"id": bytes_get(body, 0), "payload": bytes_slice(body, 1, ln), "status": "ok"}
+
 def pfd_bt_block_worker(peer, ctx, wid):
     var t = ctx["t"]
     var blocks = ctx["blocks"]
@@ -2810,6 +2844,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
     var pieces = t["pieces"]
     var widkey = "w" + str(wid)
     var fd = tcp_connect(str(peer["ip"]), int(peer["port"]))
+    pfd_tcp_set_timeout(fd, PFD_BT_TIMEOUT)
     var pid = bytes("-PF0100-" + sha1(str(now_ms()) + str(random_int(1000000)) + str(wid))[0:12])
     if not pfd_bt_handshake(fd, t["info_hash"], pid):
         state.set("w" + str(wid), "done")
@@ -2819,7 +2854,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
     pfd_bt_send_msg(fd, 2, bytes(""))
     var unchoked = false
     while true:
-        var m0 = pfd_bt_read_msg(fd)
+        var m0 = pfd_bt_read_msg_ex(fd)
         if m0["id"] == -1:
             break
         if m0["id"] == 1:
@@ -2878,10 +2913,10 @@ def pfd_bt_block_worker(peer, ctx, wid):
             idle += 1
             if idle >= 30:
                 break
-            sleep(steal)
+            sleep(300)
             continue
         idle = 0
-        var mm = pfd_bt_read_msg(fd)
+        var mm = pfd_bt_read_msg_ex(fd)
         if mm["id"] == -1:
             var ii = 0
             while ii < len(inflight):
@@ -3677,6 +3712,10 @@ def main():
                 i7 += 1
                 if i7 < len(a):
                     PFD_BT_RATE = pfd_parse_size(a[i7])
+            elif t7 == "--bt-timeout":
+                i7 += 1
+                if i7 < len(a):
+                    PFD_BT_TIMEOUT = int(a[i7])
             elif starts_with(t7, "-"):
                 print("warn: 忽略未知选项 " + t7)
             else:
