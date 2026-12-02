@@ -38,6 +38,7 @@
 - [x] M22 Magnet 支持 base32 btih（32 字符 base32 → 20 字节 info_hash，`pfd_base32_decode`）
 - [x] M23 BT 块级全局调度（全局未领取块队列 + claim 认领，跨 peer 动态分配；快 peer 多领、慢 peer 少领）
 - [x] M24 BT 块级重试 + 断点续传（片 sha 不符→重置该片块认领重下，限 6 次；稳定临时目录按 info_hash，启动校验已有分片续传）
+- [x] M25 DHT announce_peer token 严格校验（不符回 KRPC error 203 且不存）+ peer 存储上限（每 info_hash ≤200，超限淘汰最旧）
 
 ## 构建与运行
 
