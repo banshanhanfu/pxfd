@@ -64,21 +64,44 @@ def pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid):
         spawn pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid)
 
 def pfd_bt_start_seed(t, out, dir, port, seedtime):
-    if not t["is_single"]:
-        print("seed: 仅支持单文件种子，跳过做种")
-        return
-    var name = out
-    if name == "":
-        name = pfd_sanitize(str(t["name"]))
-    var path = pfd_join(dir, name)
-    if not exists(path):
-        print("seed: 文件不存在 " + path)
-        return
-    var fb = read_bytes(path)
+    var fb = bytes("")
+    if t["is_single"]:
+        var name = out
+        if name == "":
+            name = pfd_sanitize(str(t["name"]))
+        var path = pfd_join(dir, name)
+        if not exists(path):
+            print("seed: 文件不存在 " + path)
+            return
+        fb = read_bytes(path)
+    else:
+        var base = pfd_join(dir, pfd_sanitize(str(t["name"])))
+        var files = t["files"]
+        var fi = 0
+        while fi < len(files):
+            var comps = files[fi]["path"]
+            var rel = ""
+            var ci = 0
+            while ci < len(comps):
+                var cc = pfd_sanitize(str(comps[ci]))
+                if rel == "":
+                    rel = cc
+                else:
+                    rel = rel + "/" + cc
+                ci += 1
+            var fp = pfd_join(base, rel)
+            if not exists(fp):
+                print("seed: 缺文件 " + fp + "，跳过做种")
+                return
+            fb = bytes_concat(fb, read_bytes(fp))
+            fi += 1
     var ih = t["info_hash"]
     var plen = int(t["piece_length"])
     var length = int(t["length"])
     var npieces = (length + plen - 1) // plen
+    if bytes_len(fb) != length:
+        print("seed: 数据长度不符 " + str(bytes_len(fb)) + "/" + str(length) + "，跳过做种")
+        return
     var hpid = sha1(str(now_ms()))
     var ourpid = bytes("-PF0100-" + hpid[0:12])
     if str(t["announce"]) != "":

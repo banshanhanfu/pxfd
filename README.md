@@ -47,6 +47,7 @@
 - [x] M31 内置 Web UI 仪表盘（`GET /` 返回 HTML+JS：全局统计/任务列表/进度条/添加 URL/暂停继续删除，每秒刷新）+ aria2 兼容（tellStopped/tellWaiting 分页、changeUri、通知项补齐）
 - [x] M32 aria2.addTorrent / addMetalink（base64 入参）接入 RPC 任务表（非致命运行器，不进 CLI 的 exit 路径；BT 单文件+tracker；Metalink 取首个 file/url）
 - [x] M33 HTTP 连接级超时 / 流式（PX-005）：自写 HTTP/1.1 Range 流式客户端（tcp+SO_RCVTIMEO，边收边 write_at，支持自定义头/Range），`get` 分段与 RPC job 均用；https/chunked 回退整段
+- [x] M34 多文件种子做种（分片↔文件映射）：按 files 顺序读入拼接为同一数据体做种（跨文件分片正确）
 
 ## 构建与运行
 
