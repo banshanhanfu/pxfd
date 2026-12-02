@@ -44,6 +44,7 @@
 - [x] M28 连接级读超时回收（tcp_recv_ex + SO_RCVTIMEO）：BT worker 读超时→释放在途块 claim 并退出供他 peer 接手；`--bt-timeout`(默认15000ms)
 - [x] M29 BT 做种（seeding，开关 `--seed`）：下载完成后 tcp_listen 响应 peer 握手/interested/unchoke/request/piece；tracker/DHT announce；`--seed-port`/`--seed-time`；单文件
 - [x] M30 `max-overall-download-limit` 对 HTTP(RPC) 任务真正生效（聚合令牌桶节流，changeGlobalOption 即时生效）
+- [x] M31 内置 Web UI 仪表盘（`GET /` 返回 HTML+JS：全局统计/任务列表/进度条/添加 URL/暂停继续删除，每秒刷新）+ aria2 兼容（tellStopped/tellWaiting 分页、changeUri、通知项补齐）
 
 ## 构建与运行
 
@@ -86,4 +87,4 @@ PuXian 的 `import "x.px"` 为「递归包含、按路径去重、同一全局�
 - `hls.px` / `dash.px` / `metalink.px` / `ftp.px` 各协议下载
 - `bt_core.px` bencode / .torrent / tracker；`dht.px` Kademlia 客户端
 - `bt_transport.px` peer wire / magnet / PEX / 元数据；`bt_sched.px` 块级调度（多 peer/抢占/超时/限速）
-- `seed.px` 做种；`dhtnode.px` 常驻 DHT 节点；`main.px` usage + 子命令分发
+- `seed.px` 做种；`dhtnode.px` 常驻 DHT 节点；`webui.px` 内置 Web UI(base64 内嵌)；`main.px` usage + 子命令分发
