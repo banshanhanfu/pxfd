@@ -16,6 +16,9 @@ var PFD_BT_DHT = false
 var PFD_BT_NODES = []
 var PFD_BT_ANNOUNCE = false
 var PFD_DHT_TOKENS = []
+var PFD_HLS_LIVE = false
+var PFD_HLS_SECS = 0
+var PFD_HLS_MAXPOLLS = 60
 
 def pfd_find(s, sub):
     var n = len(s)
@@ -950,6 +953,121 @@ def pfd_hls_key(text):
                     ve += 1
                 res["iv"] = l[vi + 5:ve]
     return res
+
+def pfd_hls_target(text):
+    var lines = split(text, "\n")
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if starts_with(l, "#EXT-X-TARGETDURATION:"):
+            return int(pfd_trim(l[22:len(l)]))
+    return 0
+
+def pfd_hls_live_parse(text):
+    var lines = split(text, "\n")
+    var mediaseq = 0
+    var endlist = false
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if starts_with(l, "#EXT-X-MEDIA-SEQUENCE:"):
+            mediaseq = int(pfd_trim(l[22:len(l)]))
+        if pfd_find(l, "#EXT-X-ENDLIST") >= 0:
+            endlist = true
+    return {"endlist": endlist, "mediaseq": mediaseq}
+
+def pfd_cmd_hls_live(url, out, dir):
+    if url == "":
+        print("error: 缺少 URL")
+        exit(1)
+    print("HLS-LIVE " + url)
+    var r = http_request(url, "GET")
+    if int(r["status"]) != 200:
+        print("error: HTTP " + str(int(r["status"])))
+        exit(1)
+    var text = str(r["body"])
+    var media_url = url
+    if pfd_find(text, "#EXT-X-STREAM-INF") >= 0:
+        media_url = pfd_hls_master(url, text)
+        if media_url == "":
+            print("error: master 无变体")
+            exit(1)
+        print("variant: " + media_url)
+    var name = out
+    if name == "":
+        var bn = pfd_basename_url(url)
+        var dot = pfd_find(bn, ".m3u8")
+        if dot >= 0:
+            bn = bn[0:dot]
+        if bn == "":
+            bn = "live"
+        name = bn + ".ts"
+    name = pfd_sanitize(name)
+    var path = pfd_join(dir, name)
+    var acc = bytes("")
+    var nextseq = -1
+    var usekey = false
+    var keybytes = bytes("")
+    var ivhex = ""
+    var startms = now_ms()
+    var it = 0
+    while true:
+        var rr = http_request(media_url, "GET")
+        if int(rr["status"]) != 200:
+            print("error: 播放列表 HTTP " + str(int(rr["status"])))
+            exit(1)
+        var txt = str(rr["body"])
+        var meta = pfd_hls_live_parse(txt)
+        var segs = pfd_hls_segs(media_url, txt)
+        var mediaseq = int(meta["mediaseq"])
+        if nextseq < 0:
+            nextseq = mediaseq
+        var k = pfd_hls_key(txt)
+        var km = str(k["method"])
+        if km == "AES-128":
+            var kurl = pfd_url_resolve(media_url, str(k["uri"]))
+            var kr = http_request(kurl, "GET")
+            if int(kr["status"]) == 200:
+                keybytes = bytes(kr["body"])
+                usekey = true
+                ivhex = str(k["iv"])
+        elif km == "NONE":
+            usekey = false
+        var idx = 0
+        while idx < len(segs):
+            var absseq = mediaseq + idx
+            if absseq >= nextseq:
+                var sr = http_request(segs[idx], "GET")
+                var st = int(sr["status"])
+                if st == 200 or st == 206:
+                    var b = sr["body"]
+                    if usekey:
+                        var ivb = bytes("")
+                        if ivhex != "":
+                            ivb = pfd_hex_to_bytes(ivhex)
+                        else:
+                            ivb = pfd_iv_from_seq(absseq)
+                        var dec = aes_decrypt_bytes(bytes(b), keybytes, ivb)
+                        if type(dec) == "bytes":
+                            acc = bytes_concat(acc, dec)
+                    else:
+                        acc = bytes_concat(acc, bytes(b))
+                    nextseq = absseq + 1
+            idx += 1
+        write_bytes(path, acc)
+        if meta["endlist"]:
+            break
+        it += 1
+        if it >= PFD_HLS_MAXPOLLS:
+            break
+        if PFD_HLS_SECS > 0 and now_ms() - startms >= PFD_HLS_SECS * 1000:
+            break
+        var td = pfd_hls_target(txt)
+        var slp = 2000
+        if td > 0:
+            slp = td * 1000
+        if slp < 500:
+            slp = 500
+        sleep(slp)
+    print("saved " + path + " (" + str(bytes_len(acc)) + " bytes, live)")
 
 def pfd_cmd_hls(url, out, dir):
     if url == "":
@@ -2070,13 +2188,22 @@ def main():
                 i3 += 1
                 if i3 < len(a):
                     dir = a[i3]
+            elif t3 == "--live":
+                PFD_HLS_LIVE = true
+            elif t3 == "--live-secs":
+                i3 += 1
+                if i3 < len(a):
+                    PFD_HLS_SECS = int(a[i3])
             elif starts_with(t3, "-"):
                 print("warn: 忽略未知选项 " + t3)
             else:
                 if url == "":
                     url = t3
             i3 += 1
-        pfd_cmd_hls(url, out, dir)
+        if PFD_HLS_LIVE:
+            pfd_cmd_hls_live(url, out, dir)
+        else:
+            pfd_cmd_hls(url, out, dir)
         exit(0)
     if sub == "dash":
         var url = ""
