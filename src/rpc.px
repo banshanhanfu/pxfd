@@ -91,23 +91,36 @@ def pfd_job_worker(url, path, size, chunk, n, cursor, job):
         var end = start + chunk - 1
         if end >= size:
             end = size - 1
-        var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
-        var r = http_request(url, "GET", null, hh)
-        var st = int(r["status"])
-        if st != 206 and st != 200:
-            job["status"] = "error"
-            job["errorCode"] = st
-            job["_cancel"] = true
-            return
-        var body = r["body"]
-        var want = end - start + 1
-        var got = bytes_len(bytes(body))
-        if got != want:
-            job["status"] = "error"
-            job["errorCode"] = 1
-            job["_cancel"] = true
-            return
-        write_at(path, start, body)
+        var to = 30000
+        if PFD_OPTS.has("timeout_ms"):
+            to = int(PFD_OPTS["timeout_ms"])
+        var got = 0
+        var sr = pfd_http_stream_range(url, start, end, path, to)
+        if sr["unsupported"]:
+            var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
+            var r = http_request(url, "GET", null, hh)
+            var st = int(r["status"])
+            if st != 206 and st != 200:
+                job["status"] = "error"
+                job["errorCode"] = st
+                job["_cancel"] = true
+                return
+            var body = r["body"]
+            var want = end - start + 1
+            got = bytes_len(bytes(body))
+            if got != want:
+                job["status"] = "error"
+                job["errorCode"] = 1
+                job["_cancel"] = true
+                return
+            write_at(path, start, body)
+        else:
+            if not sr["ok"]:
+                job["status"] = "error"
+                job["errorCode"] = int(sr["code"])
+                job["_cancel"] = true
+                return
+            got = int(sr["n"])
         job["completedLength"] = int(job["completedLength"]) + got
         pfd_rl_throttle(got)
 

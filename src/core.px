@@ -212,20 +212,140 @@ def pfd_load_ctrl(ctrl, url, size, chunk, n, etag):
     return r
 
 # ---- 分片 worker ----
-def pfd_seg_worker(url, path, start, end, idx, state):
-    var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
-    var r = http_request(url, "GET", null, pfd_merge_hdr(hh), PFD_OPTS)
-    var st = int(r["status"])
-    if st != 206 and st != 200:
-        state.set("s" + str(idx), "err:http " + str(st))
-        return
-    var body = r["body"]
+def pfd_http_url_parts(url):
+    var u = str(url)
+    var scheme = "http"
+    var rest = u
+    if starts_with(u, "https://"):
+        scheme = "https"
+        rest = u[8:len(u)]
+    elif starts_with(u, "http://"):
+        scheme = "http"
+        rest = u[7:len(u)]
+    var slash = pfd_find(rest, "/")
+    var host = rest
+    var path = "/"
+    if slash >= 0:
+        host = rest[0:slash]
+        path = rest[slash:len(rest)]
+    var port = 80
+    if scheme == "https":
+        port = 443
+    var colon = -1
+    var j = len(host) - 1
+    while j >= 0:
+        if host[j] == ":":
+            colon = j
+            j = -1
+        j -= 1
+    if colon >= 0:
+        port = int(host[colon + 1:len(host)])
+        host = host[0:colon]
+    return {"scheme": scheme, "host": host, "port": port, "path": path}
+
+def pfd_http_stream_range(url, start, end, path, tomillis):
+    var u = pfd_http_url_parts(url)
+    if str(u["scheme"]) != "http":
+        return {"ok": false, "unsupported": true, "code": 0, "n": 0}
+    var fd = tcp_connect(str(u["host"]), int(u["port"]))
+    pfd_tcp_set_timeout(fd, tomillis)
+    var req = "GET " + str(u["path"]) + " HTTP/1.1\r\n"
+    req = req + "Host: " + str(u["host"]) + "\r\n"
+    req = req + "Range: bytes=" + str(start) + "-" + str(end) + "\r\n"
+    req = req + "Connection: close\r\n"
+    req = req + "Accept-Encoding: identity\r\n"
+    for k in PFD_HDRS.keys():
+        var kl = to_lower(str(k))
+        if kl != "host" and kl != "range" and kl != "connection" and kl != "accept-encoding":
+            req = req + str(k) + ": " + str(PFD_HDRS[k]) + "\r\n"
+    req = req + "\r\n"
+    tcp_send(fd, req)
+    var hb = ""
+    var he = -1
+    while he < 0:
+        var c = tcp_recv(fd, 4096)
+        if len(c) == 0:
+            tcp_close(fd)
+            return {"ok": false, "unsupported": false, "code": 0, "n": 0}
+        hb = hb + c
+        he = pfd_find(hb, "\r\n\r\n")
+    var header = hb[0:he]
+    var leftover = hb[he + 4:len(hb)]
+    var sp1 = pfd_find(header, " ")
+    var code = 0
+    if sp1 >= 0:
+        var rr = header[sp1 + 1:len(header)]
+        var sp2 = pfd_find(rr, " ")
+        var cs = rr
+        if sp2 >= 0:
+            cs = rr[0:sp2]
+        code = int(cs)
+    var hl = to_lower(header)
+    if pfd_find(hl, "transfer-encoding:") >= 0 and pfd_find(hl, "chunked") >= 0:
+        tcp_close(fd)
+        return {"ok": false, "unsupported": true, "code": code, "n": 0}
+    if code != 206:
+        tcp_close(fd)
+        return {"ok": false, "unsupported": true, "code": code, "n": 0}
+    var cl = -1
+    var lines = split(header, "\r\n")
+    for ln in lines:
+        var ll = to_lower(ln)
+        if starts_with(ll, "content-length:"):
+            cl = int(pfd_trim(ln[15:len(ln)]))
     var want = end - start + 1
-    var got = bytes_len(bytes(body))
-    if got != want:
-        state.set("s" + str(idx), "err:len " + str(got) + "/" + str(want))
+    if cl < 0:
+        cl = want
+    if cl > want:
+        cl = want
+    var cur = start
+    var wrote = 0
+    if bytes_len(bytes(leftover)) > 0:
+        write_at(path, cur, leftover)
+        var tl = bytes_len(bytes(leftover))
+        cur = cur + tl
+        wrote = wrote + tl
+    while wrote < cl:
+        var need = cl - wrote
+        var rl = 65536
+        if need < rl:
+            rl = need
+        var cc = tcp_recv(fd, rl)
+        if len(cc) == 0:
+            break
+        write_at(path, cur, cc)
+        var gl = bytes_len(bytes(cc))
+        cur = cur + gl
+        wrote = wrote + gl
+    tcp_close(fd)
+    if wrote != want:
+        return {"ok": false, "unsupported": false, "code": code, "n": wrote}
+    return {"ok": true, "unsupported": false, "code": code, "n": wrote}
+
+def pfd_seg_worker(url, path, start, end, idx, state):
+    var to = 30000
+    if PFD_OPTS.has("timeout_ms"):
+        to = int(PFD_OPTS["timeout_ms"])
+    var sr = pfd_http_stream_range(url, start, end, path, to)
+    if sr["unsupported"]:
+        var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
+        var r = http_request(url, "GET", null, pfd_merge_hdr(hh), PFD_OPTS)
+        var st = int(r["status"])
+        if st != 206 and st != 200:
+            state.set("s" + str(idx), "err:http " + str(st))
+            return
+        var body = r["body"]
+        var want = end - start + 1
+        var got = bytes_len(bytes(body))
+        if got != want:
+            state.set("s" + str(idx), "err:len " + str(got) + "/" + str(want))
+            return
+        write_at(path, start, body)
+        state.set("s" + str(idx), "ok")
         return
-    write_at(path, start, body)
+    if not sr["ok"]:
+        state.set("s" + str(idx), "err:http " + str(sr["code"]))
+        return
     state.set("s" + str(idx), "ok")
 
 def pfd_segmented(url, path, size, conns, etag, out):
