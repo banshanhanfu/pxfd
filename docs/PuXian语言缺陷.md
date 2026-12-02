@@ -1,7 +1,7 @@
 # PuXian 语言缺陷 / 易踩点（pxfd 开发实录）
 
 > 记录开发 pxfd 过程中遇到的 **PuXian（普贤）语言/运行时层** 的问题。基线：**px 0.2.456 / aarch64 / C 轨**（2026-12-01 升级；早期条目实测于 0.2.451）。
-> 约定：只记「语言/运行时/内建」层面的缺陷或反直觉点；pxfd 自身 bug 不放这里。
+> 约定：只记「语言/运行时/内建」层面的缺陷或反直觉点；pxfd 自身 bug 不放这里。下表按编号连续排列于同一张表。
 
 | 编号 | 级别 | 现象 | 复现/要点 | 影响 | 建议 |
 |---|---|---|---|---|---|
@@ -11,13 +11,9 @@
 | PX-004 | 缺口 | **无内置 `index_of`**（`strings` stdlib 里有，但不是默认可见的内建）；找子串需自写扫描或 `contains` | — | 需手写 `find` 工具函数 | 考虑把 `index_of/last_index_of` 提升为内建，或在快速参考里澄清其为 stdlib |
 | PX-005 | 能力缺口 | **`http_get_stream(url, handler)` 不接受自定义请求头/Range**，无法做"带 Range 的流式分段下载" | 只能整段 `http_request` 拉到内存 | 大文件分段时**每分片整段缓冲**、内存偏高 | 建议 `http_request`/`http_get_stream` 支持流式响应体（回调或返回流句柄），以便边收边落盘/限定缓冲 |
 | PX-006 | 发行缺口 | aarch64 仍**缺 QUIC/H3 预置库**（ngtcp2 + openssl-quictls）；注：`pxvm`(.pxe 宿主) 已自 **0.2.456** 起随 aarch64 包提供 | 0.2.456 包内 `bootstrap/pxvm` 为 aarch64 静态件、可用；`libngtcp2/libssl.a` 仍无 | aarch64 暂用 H1/H2 | H3 待官方补 QUIC 预置库即插 |
-
-| PX-007 | 能力缺口 | `http_serve` 无法在**同一端口**做 WebSocket 升级（handler 只拿到 req、拿不到 fd/upgrade）；`ws_serve` 是**独立端口**且绑 `INADDR_ANY`（无 host 选项） | ws 只能另起端口 | 与 aria2「同端口 `/jsonrpc` WS」不兼容；pxfd 用独立 **opt-in** WS 端口 `--rpc-ws-port`（默认关）规避 AND 避免外露 | 建议 http_serve 支持 WS upgrade 钩子，或 ws_serve 支持 host/loopback 绑定 |
-
+| PX-007 | 能力缺口 | `http_serve` 无法在**同一端口**做 WebSocket 升级（handler 只拿到 req、拿不到 fd/upgrade）；`ws_serve` 是**独立端口**且绑 `INADDR_ANY`（无 host 选项） | ws 只能另起端口 | 与 aria2「同端口 `/jsonrpc` WS」不兼容；pxfd 用独立 **opt-in** WS 端口 `--rpc-ws-port`（默认关）规避且避免外露 | 建议 http_serve 支持 WS upgrade 钩子，或 ws_serve 支持 host/loopback 绑定 |
 | PX-008 | 易踩 | `write_at(path, 偏移, content)` 的 `content` 只吃 **str**；传 **bytes** 时不报错但写入内容/长度不对（二进制偏移写踩坑） | 用 bytes 作 content 做偏移写 → 产物内容错 | HLS 分片解密后偏移写踩坑 | 二进制分段落盘改用「累积 bytes + `write_bytes` 一次性写」，或让 write_at 支持 bytes |
-
 | PX-009 | 能力缺口 | **无 SSH/SFTP 内建**（无 `ssh_connect`/`sftp_*` 等，仅 `tcp_*`/`tls_*`） | 无法实现 SFTP 客户端 | pxfd SFTP 无法落地 | 需运行时提供 SSH 栈或引入 libssh2，否则 SFTP 只能外部工具 |
-
 | PX-010 | 能力缺口 | `udp_recv(sock,maxlen)` **阻塞且无超时/无 select**；对无响应节点会一直等 | DHT 查询无响应节点会卡住 | pxfd DHT 对 mock 可用；真实弱网需谨慎 | 建议 udp 增加 recv 超时或 udp_opt |
 
-> 备注（非缺陷，workaround 要点）：`bytes_len(bytes(s))` 取字节数（`len(s)` 是字符数，二进制要用 bytes）；`write_at(path, offset, content)` 支持偏移写、文件不存在自动创建；`http_request` 返回体二进制安全（`bytes(body)` 保真）；整数整除用 `//`。
+> 备注（非缺陷，workaround 要点）：`bytes_len(bytes(s))` 取字节数（`len(s)` 是字符数，二进制要用 bytes）；`write_at(path, offset, content)` 支持偏移写、文件不存在自动创建，但**`content` 需为 str**（二进制见 PX-008）；`http_request` 返回体二进制安全（`bytes(body)` 保真）；整数整除用 `//`。
