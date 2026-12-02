@@ -39,3 +39,5 @@ PFD_GLOBAL_OPTS.set("max-concurrent-downloads", "5")
 PFD_GLOBAL_OPTS.set("max-overall-download-limit", "0")
 PFD_GLOBAL_OPTS.set("max-overall-upload-limit", "0")
 PFD_GLOBAL_OPTS.set("continue", "true")
+var PFD_RL_LAST = 0
+var PFD_RL_TOK = 0.0

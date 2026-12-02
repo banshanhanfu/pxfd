@@ -45,6 +45,36 @@ def pfd_job_status(job):
         "errorCode": str(job["errorCode"]), "errorMessage": "", "numPieces": "1",
         "pieceLength": total, "bitfield": "", "followedBy": [], "following": "", "belongsTo": ""}
 
+def pfd_rl_limit():
+    var v = "0"
+    if PFD_GLOBAL_OPTS.has("max-overall-download-limit"):
+        v = str(PFD_GLOBAL_OPTS["max-overall-download-limit"])
+    return pfd_parse_size(v)
+
+def pfd_rl_throttle(nbytes):
+    var lim = pfd_rl_limit()
+    if lim <= 0:
+        return
+    var now = now_ms()
+    if int(PFD_RL_LAST) == 0:
+        PFD_RL_LAST = now
+        PFD_RL_TOK = 0.0
+    var elapsed = now - int(PFD_RL_LAST)
+    if elapsed > 0:
+        PFD_RL_TOK = float(PFD_RL_TOK) + float(elapsed) * float(lim) / 1000.0
+        PFD_RL_LAST = now
+    var cap = float(lim)
+    if float(PFD_RL_TOK) > cap:
+        PFD_RL_TOK = cap
+    PFD_RL_TOK = float(PFD_RL_TOK) - float(nbytes)
+    if float(PFD_RL_TOK) < 0.0:
+        var need_ms = int((0.0 - float(PFD_RL_TOK)) * 1000.0 / float(lim))
+        if need_ms < 1:
+            need_ms = 1
+        sleep(need_ms)
+        PFD_RL_LAST = now_ms()
+        PFD_RL_TOK = 0.0
+
 def pfd_job_worker(url, path, size, chunk, n, cursor, job):
     while true:
         if job["_cancel"]:
@@ -79,6 +109,7 @@ def pfd_job_worker(url, path, size, chunk, n, cursor, job):
             return
         write_at(path, start, body)
         job["completedLength"] = int(job["completedLength"]) + got
+        pfd_rl_throttle(got)
 
 def pfd_job_run(job):
     var url = str(job["uris"][0])
@@ -121,6 +152,7 @@ def pfd_job_run(job):
             job["errorCode"] = st
             return
         write_bytes(path, r["body"])
+        pfd_rl_throttle(size)
         job["completedLength"] = size
         job["totalLength"] = size
         job["status"] = "complete"
