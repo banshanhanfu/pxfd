@@ -1,0 +1,327 @@
+def pfd_url_origin(u):
+    var i = pfd_find(u, "://")
+    if i < 0:
+        return ""
+    var j = i + 3
+    var k = pfd_find(u[j:len(u)], "/")
+    if k < 0:
+        return u
+    return u[0:j + k]
+
+def pfd_url_dir(u):
+    var nofr = u
+    var q = pfd_find(nofr, "?")
+    if q >= 0:
+        nofr = nofr[0:q]
+    var j = len(nofr) - 1
+    var s = -1
+    while j >= 0:
+        if nofr[j] == "/":
+            s = j
+            j = -1
+        j -= 1
+    if s < 0:
+        return u
+    return nofr[0:s + 1]
+
+def pfd_url_resolve(base, ref):
+    if starts_with(ref, "http://") or starts_with(ref, "https://"):
+        return ref
+    if starts_with(ref, "/"):
+        return pfd_url_origin(base) + ref
+    return pfd_url_dir(base) + ref
+
+def pfd_hls_master(base, text):
+    var lines = split(text, "\n")
+    var best = ""
+    var bestbw = -1
+    var i = 0
+    while i < len(lines):
+        var l = pfd_trim(lines[i])
+        if starts_with(l, "#EXT-X-STREAM-INF"):
+            var bw = -1
+            var bi = pfd_find(l, "BANDWIDTH=")
+            if bi >= 0:
+                var rest = l[bi + 10:len(l)]
+                var e = 0
+                while e < len(rest) and contains("0123456789", rest[e]):
+                    e += 1
+                if e > 0:
+                    bw = int(rest[0:e])
+            var j = i + 1
+            while j < len(lines):
+                var nxt = pfd_trim(lines[j])
+                if nxt != "" and not starts_with(nxt, "#"):
+                    if bw > bestbw:
+                        bestbw = bw
+                        best = nxt
+                    j = len(lines)
+                j += 1
+        i += 1
+    return pfd_url_resolve(base, best)
+
+def pfd_hls_segs(base, text):
+    var out = []
+    var lines = split(text, "\n")
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if l == "":
+            continue
+        if starts_with(l, "#"):
+            continue
+        out.append(pfd_url_resolve(base, l))
+    return out
+
+def pfd_hex_to_bytes(h):
+    var out = bytes("")
+    var i = 0
+    while i + 1 < len(h):
+        var hi = hex_to_int(h[i:i + 1])
+        var lo = hex_to_int(h[i + 1:i + 2])
+        if hi == null:
+            return out
+        if lo == null:
+            return out
+        out = bytes_concat(out, int_to_bytes(int(hi) * 16 + int(lo), 1))
+        i += 2
+    return out
+
+def pfd_iv_from_seq(seq):
+    var arr = []
+    var x = seq
+    var k = 0
+    while k < 16:
+        arr.append(x % 256)
+        x = x // 256
+        k += 1
+    var out = bytes("")
+    var j = 15
+    while j >= 0:
+        out = bytes_concat(out, int_to_bytes(arr[j], 1))
+        j -= 1
+    return out
+
+def pfd_hls_key(text):
+    var res = {"method": "NONE", "uri": "", "iv": ""}
+    var lines = split(text, "\n")
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if starts_with(l, "#EXT-X-KEY"):
+            if pfd_find(l, "METHOD=NONE") >= 0:
+                res["method"] = "NONE"
+                return res
+            var mi = pfd_find(l, "METHOD=")
+            if mi >= 0:
+                var me = mi + 7
+                while me < len(l) and l[me] != ",":
+                    me += 1
+                res["method"] = pfd_trim(l[mi + 7:me])
+            var ui = pfd_find(l, "URI=\"")
+            if ui >= 0:
+                var ue = pfd_find(l[ui + 5:len(l)], "\"")
+                if ue >= 0:
+                    res["uri"] = l[ui + 5:ui + 5 + ue]
+            var vi = pfd_find(l, "IV=0x")
+            if vi >= 0:
+                var ve = vi + 5
+                while ve < len(l) and l[ve] != ",":
+                    ve += 1
+                res["iv"] = l[vi + 5:ve]
+    return res
+
+def pfd_hls_target(text):
+    var lines = split(text, "\n")
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if starts_with(l, "#EXT-X-TARGETDURATION:"):
+            return int(pfd_trim(l[22:len(l)]))
+    return 0
+
+def pfd_hls_live_parse(text):
+    var lines = split(text, "\n")
+    var mediaseq = 0
+    var endlist = false
+    for raw in lines:
+        var l = pfd_trim(raw)
+        if starts_with(l, "#EXT-X-MEDIA-SEQUENCE:"):
+            mediaseq = int(pfd_trim(l[22:len(l)]))
+        if pfd_find(l, "#EXT-X-ENDLIST") >= 0:
+            endlist = true
+    return {"endlist": endlist, "mediaseq": mediaseq}
+
+def pfd_cmd_hls_live(url, out, dir):
+    if url == "":
+        print("error: 缺少 URL")
+        exit(1)
+    print("HLS-LIVE " + url)
+    var r = http_request(url, "GET")
+    if int(r["status"]) != 200:
+        print("error: HTTP " + str(int(r["status"])))
+        exit(1)
+    var text = str(r["body"])
+    var media_url = url
+    if pfd_find(text, "#EXT-X-STREAM-INF") >= 0:
+        media_url = pfd_hls_master(url, text)
+        if media_url == "":
+            print("error: master 无变体")
+            exit(1)
+        print("variant: " + media_url)
+    var name = out
+    if name == "":
+        var bn = pfd_basename_url(url)
+        var dot = pfd_find(bn, ".m3u8")
+        if dot >= 0:
+            bn = bn[0:dot]
+        if bn == "":
+            bn = "live"
+        name = bn + ".ts"
+    name = pfd_sanitize(name)
+    var path = pfd_join(dir, name)
+    var acc = bytes("")
+    var nextseq = -1
+    var usekey = false
+    var keybytes = bytes("")
+    var ivhex = ""
+    var startms = now_ms()
+    var it = 0
+    while true:
+        var rr = http_request(media_url, "GET")
+        if int(rr["status"]) != 200:
+            print("error: 播放列表 HTTP " + str(int(rr["status"])))
+            exit(1)
+        var txt = str(rr["body"])
+        var meta = pfd_hls_live_parse(txt)
+        var segs = pfd_hls_segs(media_url, txt)
+        var mediaseq = int(meta["mediaseq"])
+        if nextseq < 0:
+            nextseq = mediaseq
+        var k = pfd_hls_key(txt)
+        var km = str(k["method"])
+        if km == "AES-128":
+            var kurl = pfd_url_resolve(media_url, str(k["uri"]))
+            var kr = http_request(kurl, "GET")
+            if int(kr["status"]) == 200:
+                keybytes = bytes(kr["body"])
+                usekey = true
+                ivhex = str(k["iv"])
+        elif km == "NONE":
+            usekey = false
+        var idx = 0
+        while idx < len(segs):
+            var absseq = mediaseq + idx
+            if absseq >= nextseq:
+                var sr = http_request(segs[idx], "GET")
+                var st = int(sr["status"])
+                if st == 200 or st == 206:
+                    var b = sr["body"]
+                    if usekey:
+                        var ivb = bytes("")
+                        if ivhex != "":
+                            ivb = pfd_hex_to_bytes(ivhex)
+                        else:
+                            ivb = pfd_iv_from_seq(absseq)
+                        var dec = aes_decrypt_bytes(bytes(b), keybytes, ivb)
+                        if type(dec) == "bytes":
+                            acc = bytes_concat(acc, dec)
+                    else:
+                        acc = bytes_concat(acc, bytes(b))
+                    nextseq = absseq + 1
+            idx += 1
+        write_bytes(path, acc)
+        if meta["endlist"]:
+            break
+        it += 1
+        if it >= PFD_HLS_MAXPOLLS:
+            break
+        if PFD_HLS_SECS > 0 and now_ms() - startms >= PFD_HLS_SECS * 1000:
+            break
+        var td = pfd_hls_target(txt)
+        var slp = 2000
+        if td > 0:
+            slp = td * 1000
+        if slp < 500:
+            slp = 500
+        sleep(slp)
+    print("saved " + path + " (" + str(bytes_len(acc)) + " bytes, live)")
+
+def pfd_cmd_hls(url, out, dir):
+    if url == "":
+        print("error: 缺少 URL")
+        exit(1)
+    print("HLS " + url)
+    var r = http_request(url, "GET")
+    if int(r["status"]) != 200:
+        print("error: HTTP " + str(r["status"]))
+        exit(1)
+    var text = str(r["body"])
+    var media_url = url
+    if pfd_find(text, "#EXT-X-STREAM-INF") >= 0:
+        media_url = pfd_hls_master(url, text)
+        if media_url == "":
+            print("error: master 无可用变体")
+            exit(1)
+        print("variant: " + media_url)
+        var r2 = http_request(media_url, "GET")
+        if int(r2["status"]) != 200:
+            print("error: variant HTTP " + str(r2["status"]))
+            exit(1)
+        text = str(r2["body"])
+    var k = pfd_hls_key(text)
+    var usekey = false
+    var keybytes = bytes("")
+    var ivhex = str(k["iv"])
+    var km = str(k["method"])
+    if km == "AES-128":
+        var kurl = pfd_url_resolve(media_url, str(k["uri"]))
+        var kr = http_request(kurl, "GET")
+        if int(kr["status"]) != 200:
+            print("error: 取密钥失败 HTTP " + str(kr["status"]))
+            exit(1)
+        keybytes = bytes(kr["body"])
+        usekey = true
+    elif km != "NONE":
+        print("error: 不支持的加密方式 " + km)
+        exit(1)
+    var segs = pfd_hls_segs(media_url, text)
+    if len(segs) == 0:
+        print("error: 未找到分片")
+        exit(1)
+    var name = out
+    if name == "":
+        var bn = pfd_basename_url(url)
+        var dot = pfd_find(bn, ".m3u8")
+        if dot >= 0:
+            bn = bn[0:dot]
+        if bn == "":
+            bn = "hls"
+        name = bn + ".ts"
+    name = pfd_sanitize(name)
+    var path = pfd_join(dir, name)
+    var acc = bytes("")
+    var i = 0
+    while i < len(segs):
+        var sr = http_request(segs[i], "GET")
+        var st = int(sr["status"])
+        if st != 200 and st != 206:
+            print("error: 分片 " + str(i) + " HTTP " + str(st))
+            exit(1)
+        var b = sr["body"]
+        if usekey:
+            var ivb = bytes("")
+            if ivhex != "":
+                ivb = pfd_hex_to_bytes(ivhex)
+            else:
+                ivb = pfd_iv_from_seq(i)
+            var dec = aes_decrypt_bytes(bytes(b), keybytes, ivb)
+            if type(dec) != "bytes":
+                print("error: 分片 " + str(i) + " 解密失败")
+                exit(1)
+            acc = bytes_concat(acc, dec)
+        else:
+            acc = bytes_concat(acc, bytes(b))
+        i += 1
+    write_bytes(path, acc)
+    print("saved " + path + " (" + str(len(segs)) + " segs, " + str(bytes_len(acc)) + " bytes)")
+
+
+# ================= M8：DASH 点播（SegmentTemplate $Number$ MVP）=================

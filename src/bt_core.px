@@ -1,0 +1,149 @@
+def pfd_bt_dec(b, pos):
+    var c = bytes_get(b, pos)
+    if c == 105:
+        var e = pos + 1
+        while bytes_get(b, e) != 101:
+            e += 1
+        return [int(bytes_to_str(bytes_slice(b, pos + 1, e))), e + 1]
+    if c == 108:
+        var arr = []
+        var p = pos + 1
+        while bytes_get(b, p) != 101:
+            var r = pfd_bt_dec(b, p)
+            arr.append(r[0])
+            p = r[1]
+        return [arr, p + 1]
+    if c == 100:
+        var dct = {}
+        var p = pos + 1
+        while bytes_get(b, p) != 101:
+            var kr = pfd_bt_dec(b, p)
+            var key = bytes_to_str(kr[0])
+            var vr = pfd_bt_dec(b, kr[1])
+            dct.set(key, vr[0])
+            p = vr[1]
+        return [dct, p + 1]
+    var e2 = pos
+    while bytes_get(b, e2) != 58:
+        e2 += 1
+    var ln = int(bytes_to_str(bytes_slice(b, pos, e2)))
+    return [bytes_slice(b, e2 + 1, e2 + 1 + ln), e2 + 1 + ln]
+
+def pfd_bt_enc(v):
+    var t = type(v)
+    if t == "int":
+        return bytes("i" + str(v) + "e")
+    if t == "float":
+        return bytes("i" + str(int(v)) + "e")
+    if t == "bytes":
+        return bytes_concat(bytes(str(bytes_len(v)) + ":"), v)
+    if t == "string":
+        var bb = bytes(v)
+        return bytes_concat(bytes(str(bytes_len(bb)) + ":"), bb)
+    if t == "list":
+        var out = bytes("l")
+        for it in v:
+            out = bytes_concat(out, pfd_bt_enc(it))
+        return bytes_concat(out, bytes("e"))
+    if t == "dict":
+        var out2 = bytes("d")
+        var ks = v.keys()
+        ks.sort()
+        for k in ks:
+            out2 = bytes_concat(out2, pfd_bt_enc(str(k)))
+            out2 = bytes_concat(out2, pfd_bt_enc(v[k]))
+        return bytes_concat(out2, bytes("e"))
+    return bytes("")
+
+def pfd_url_enc_bytes(b):
+    var out = ""
+    var i = 0
+    while i < bytes_len(b):
+        var x = bytes_get(b, i)
+        var ok = false
+        if x >= 48 and x <= 57:
+            ok = true
+        if x >= 65 and x <= 90:
+            ok = true
+        if x >= 97 and x <= 122:
+            ok = true
+        if x == 45 or x == 46 or x == 95 or x == 126:
+            ok = true
+        if ok:
+            out = out + bytes_to_str(int_to_bytes(x, 1))
+        else:
+            out = out + "%" + to_upper(int_to_hex(x, 2))
+        i += 1
+    return out
+
+def pfd_bt_from_info(info, ih, ann):
+    var out = {"announce": ann, "info_hash": ih,
+        "name": bytes_to_str(info["name"]), "piece_length": int(info["piece length"]),
+        "pieces": info["pieces"], "is_single": info.has("length")}
+    if info.has("length"):
+        out["length"] = int(info["length"])
+        var fl = []
+        fl.append({"path": [bytes_to_str(info["name"])], "length": int(info["length"])})
+        out["files"] = fl
+    else:
+        var total = 0
+        var fl2 = []
+        var fs = info["files"]
+        var fi = 0
+        while fi < len(fs):
+            var fe = fs[fi]
+            var comps = fe["path"]
+            var cl = []
+            var cj = 0
+            while cj < len(comps):
+                cl.append(bytes_to_str(comps[cj]))
+                cj += 1
+            var flen = int(fe["length"])
+            fl2.append({"path": cl, "length": flen})
+            total = total + flen
+            fi += 1
+        out["length"] = total
+        out["files"] = fl2
+    return out
+
+def pfd_bt_torrent(b):
+    var d = pfd_bt_dec(b, 0)[0]
+    var info = d["info"]
+    var ih = pfd_hex_to_bytes(sha1(pfd_bt_enc(info)))
+    var ann = ""
+    if d.has("announce"):
+        ann = bytes_to_str(d["announce"])
+    return pfd_bt_from_info(info, ih, ann)
+
+def pfd_bt_peers(announce, ih, pid, length):
+    var sep = "?"
+    if pfd_find(announce, "?") >= 0:
+        sep = "&"
+    var q1 = "info_hash=" + pfd_url_enc_bytes(ih)
+    var q2 = "&peer_id=" + pfd_url_enc_bytes(pid) + "&port=6881&uploaded=0&downloaded=0"
+    var q3 = "&left=" + str(length) + "&compact=1"
+    var url = announce + sep + q1 + q2 + q3
+    var resp = http_request(url, "GET")
+    if int(resp["status"]) != 200:
+        print("error: tracker HTTP " + str(resp["status"]))
+        return []
+    var pr = pfd_bt_dec(bytes(resp["body"]), 0)[0]
+    var peers = []
+    if type(pr) == "dict" and pr.has("peers"):
+        var pb = pr["peers"]
+        if type(pb) == "bytes":
+            var nn = bytes_len(pb) // 6
+            var i = 0
+            while i < nn:
+                var off = i * 6
+                var o1 = str(bytes_get(pb, off)) + "." + str(bytes_get(pb, off + 1))
+                var o2 = "." + str(bytes_get(pb, off + 2)) + "." + str(bytes_get(pb, off + 3))
+                var ip = o1 + o2
+                var po = bytes_get(pb, off + 4) * 256 + bytes_get(pb, off + 5)
+                peers.append({"ip": ip, "port": po})
+                i += 1
+        elif type(pb) == "list":
+            for pd in pb:
+                peers.append({"ip": bytes_to_str(pd["ip"]), "port": int(pd["port"])})
+    return peers
+

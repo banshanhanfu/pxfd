@@ -1,0 +1,447 @@
+def pfd_tcp_readn(fd, n):
+    var buf = bytes("")
+    while bytes_len(buf) < n:
+        var c = tcp_recv(fd, n - bytes_len(buf))
+        if len(c) == 0:
+            return buf
+        buf = bytes_concat(buf, bytes(c))
+    return buf
+
+def pfd_bt_handshake(fd, ih, pid):
+    var p = int_to_bytes(19, 1)
+    p = bytes_concat(p, bytes("BitTorrent protocol"))
+    p = bytes_concat(p, int_to_bytes(0, 8))
+    p = bytes_concat(p, ih)
+    p = bytes_concat(p, pid)
+    tcp_send(fd, p)
+    var resp = pfd_tcp_readn(fd, 68)
+    if bytes_len(resp) < 68:
+        return false
+    if bytes_get(resp, 0) != 19:
+        return false
+    var r_ih = bytes_slice(resp, 28, 48)
+    if bytes_to_hex(r_ih) != bytes_to_hex(ih):
+        return false
+    return true
+
+def pfd_bt_send_msg(fd, id, payload):
+    var body = bytes_concat(int_to_bytes(id, 1), payload)
+    var msg = bytes_concat(int_to_bytes(bytes_len(body), 4), body)
+    tcp_send(fd, msg)
+
+def pfd_bt_read_msg(fd):
+    var lb = pfd_tcp_readn(fd, 4)
+    if bytes_len(lb) < 4:
+        return {"id": -1, "payload": bytes("")}
+    var ln = pfd_be32(lb, 0)
+    if ln == 0:
+        return {"id": -2, "payload": bytes("")}
+    var body = pfd_tcp_readn(fd, ln)
+    if bytes_len(body) < ln:
+        return {"id": -1, "payload": bytes("")}
+    return {"id": bytes_get(body, 0), "payload": bytes_slice(body, 1, ln)}
+
+def pfd_zeros(n):
+    if n <= 0:
+        return bytes("")
+    var chunk = int_to_bytes(0, 1)
+    while bytes_len(chunk) < n:
+        chunk = bytes_concat(chunk, chunk)
+    return bytes_slice(chunk, 0, n)
+
+def pfd_bytes_splice(buf, off, data):
+    var ln = bytes_len(data)
+    var head = bytes_slice(buf, 0, off)
+    var tail = bytes_slice(buf, off + ln, bytes_len(buf))
+    return bytes_concat(bytes_concat(head, data), tail)
+
+def pfd_piece_download(fd, pi, thisplen, block):
+    var nblocks = (thisplen + block - 1) // block
+    var b = 0
+    while b < nblocks:
+        var begin = b * block
+        var reql = block
+        if begin + reql > thisplen:
+            reql = thisplen - begin
+        var req = bytes_concat(int_to_bytes(pi, 4), int_to_bytes(begin, 4))
+        req = bytes_concat(req, int_to_bytes(reql, 4))
+        pfd_bt_send_msg(fd, 6, req)
+        b += 1
+    var pbuf = pfd_zeros(thisplen)
+    var recvd = {}
+    while len(recvd.keys()) < nblocks:
+        var mm = pfd_bt_read_msg(fd)
+        if mm["id"] == -1:
+            print("error: peer 断开(分片 " + str(pi) + ")")
+            exit(1)
+        if mm["id"] == 20:
+            var ep = mm["payload"]
+            if bytes_len(ep) >= 1:
+                var eid = bytes_get(ep, 0)
+                if eid == 2:
+                    pfd_bt_pex_parse(bytes_slice(ep, 1, bytes_len(ep)))
+                elif eid == 0:
+                    var hd = pfd_bt_dec(bytes_slice(ep, 1, bytes_len(ep)), 0)[0]
+                    if type(hd) == "dict" and hd.has("m"):
+                        var hm = hd["m"]
+                        if type(hm) == "dict" and hm.has("ut_pex"):
+                            PFD_PEER_PEX_ID = int(hm["ut_pex"])
+        if mm["id"] == 7:
+            var pay = mm["payload"]
+            var midx = pfd_be32(pay, 0)
+            var mbeg = pfd_be32(pay, 4)
+            var dbytes = bytes_slice(pay, 8, bytes_len(pay))
+            if midx == pi and mbeg + bytes_len(dbytes) <= thisplen:
+                if not recvd.has(str(mbeg)):
+                    pbuf = pfd_bytes_splice(pbuf, mbeg, dbytes)
+                    recvd.set(str(mbeg), true)
+    return pbuf
+
+def pfd_dirname(path):
+    var s = str(path)
+    var i = len(s) - 1
+    while i >= 0:
+        if s[i] == "/":
+            return s[0:i]
+        i -= 1
+    return "."
+
+def pfd_mkdirs(dirpath):
+    var s = str(dirpath)
+    if s == "" or s == ".":
+        return
+    var parts = split(s, "/")
+    var cur = ""
+    var i = 0
+    if s[0] == "/":
+        cur = "/"
+    while i < len(parts):
+        var p = parts[i]
+        if p != "":
+            if cur == "" or cur == "/":
+                cur = cur + p
+            else:
+                cur = cur + "/" + p
+            if not exists(cur):
+                mkdir(cur)
+        i += 1
+
+def pfd_bt_download(fd, t, out, dir):
+    var name = out
+    if name == "":
+        name = pfd_sanitize(str(t["name"]))
+    var target = pfd_join(dir, name)
+    pfd_bt_send_msg(fd, 2, bytes(""))
+    var unchoked = false
+    while true:
+        var m = pfd_bt_read_msg(fd)
+        if m["id"] == -1:
+            print("error: peer 提前断开")
+            tcp_close(fd)
+            exit(1)
+        if m["id"] == 1:
+            unchoked = true
+            break
+    var piece_length = int(t["piece_length"])
+    var length = int(t["length"])
+    var pieces = t["pieces"]
+    var npieces = (length + piece_length - 1) // piece_length
+    var block = 16384
+    var filebytes = bytes("")
+    var pi = 0
+    while pi < npieces:
+        var pstart = pi * piece_length
+        var thisplen = piece_length
+        if pstart + thisplen > length:
+            thisplen = length - pstart
+        var pbuf = pfd_piece_download(fd, pi, thisplen, block)
+        var ph = to_lower(sha1(pbuf))
+        var exp = to_lower(bytes_to_hex(bytes_slice(pieces, pi * 20, pi * 20 + 20)))
+        if ph != exp:
+            print("error: 分片 " + str(pi) + " sha1 校验失败")
+            tcp_close(fd)
+            exit(1)
+        filebytes = bytes_concat(filebytes, pbuf)
+        pi += 1
+    tcp_close(fd)
+    if bytes_len(filebytes) != length:
+        print("error: 大小不符 " + str(bytes_len(filebytes)) + "/" + str(length))
+        exit(1)
+    if t["is_single"]:
+        write_bytes(target, filebytes)
+        var summ = "saved " + target + " (" + str(bytes_len(filebytes)) + " bytes, "
+        print(summ + str(npieces) + " pieces, sha1 ok)")
+    else:
+        var base = pfd_join(dir, pfd_sanitize(str(t["name"])))
+        var files = t["files"]
+        var fo = 0
+        var fi = 0
+        while fi < len(files):
+            var fe = files[fi]
+            var comps = fe["path"]
+            var rel = ""
+            var ci = 0
+            while ci < len(comps):
+                var cc = pfd_sanitize(str(comps[ci]))
+                if rel == "":
+                    rel = cc
+                else:
+                    rel = rel + "/" + cc
+                ci += 1
+            var fpath = pfd_join(base, rel)
+            pfd_mkdirs(pfd_dirname(fpath))
+            var flen = int(fe["length"])
+            write_bytes(fpath, bytes_slice(filebytes, fo, fo + flen))
+            fo = fo + flen
+            print("  wrote " + fpath + " (" + str(flen) + " bytes)")
+            fi += 1
+        var msum = "saved " + base + " (" + str(len(files)) + " files, "
+        print(msum + str(bytes_len(filebytes)) + " bytes, sha1 ok)")
+    if len(PFD_BT_PEX_PEERS) > 0:
+        print("PEX peers learned: " + str(len(PFD_BT_PEX_PEERS)))
+    if PFD_BT_DHT and PFD_BT_ANNOUNCE:
+        pfd_dht_announce(t["info_hash"], 6881)
+        print("DHT announce_peer sent to " + str(len(PFD_DHT_TOKENS)) + " nodes")
+
+def pfd_url_decode(s):
+    var out = ""
+    var t = str(s)
+    var i = 0
+    while i < len(t):
+        var c = t[i]
+        if c == "%" and i + 2 < len(t):
+            var hi = hex_to_int(t[i + 1:i + 2])
+            var lo = hex_to_int(t[i + 2:i + 3])
+            if hi != null and lo != null:
+                out = out + bytes_to_str(int_to_bytes(int(hi) * 16 + int(lo), 1))
+                i += 3
+            else:
+                out = out + c
+                i += 1
+        else:
+            out = out + c
+            i += 1
+    return out
+
+def pfd_b32_val(c):
+    var A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    return pfd_find(A, to_upper(str(c)))
+
+def pfd_base32_decode(ss):
+    var t = to_upper(str(ss))
+    var out = bytes("")
+    var i = 0
+    while i + 8 <= len(t):
+        var v = 0
+        var j = 0
+        var ok = true
+        while j < 8:
+            var n = pfd_b32_val(t[i + j])
+            if n < 0:
+                ok = false
+                j = 8
+            else:
+                v = v * 32 + n
+                j += 1
+        if not ok:
+            return bytes("")
+        out = bytes_concat(out, int_to_bytes((v >> 32) & 255, 1))
+        out = bytes_concat(out, int_to_bytes((v >> 24) & 255, 1))
+        out = bytes_concat(out, int_to_bytes((v >> 16) & 255, 1))
+        out = bytes_concat(out, int_to_bytes((v >> 8) & 255, 1))
+        out = bytes_concat(out, int_to_bytes(v & 255, 1))
+        i += 8
+    return out
+
+def pfd_magnet_parse(uri):
+    var u = str(uri)
+    var q = ""
+    var qi = pfd_find(u, "?")
+    if qi >= 0:
+        q = u[qi + 1:len(u)]
+    var res = {"info_hash": bytes(""), "name": "", "trackers": []}
+    var parts = split(q, "&")
+    for pp in parts:
+        var eq = pfd_find(pp, "=")
+        if eq > 0:
+            var k = pp[0:eq]
+            var v = pp[eq + 1:len(pp)]
+            if k == "xt":
+                if pfd_find(v, "urn:btih:") >= 0:
+                    var hi2 = v[9:len(v)]
+                    if len(hi2) == 40:
+                        res["info_hash"] = pfd_hex_to_bytes(hi2)
+                    elif len(hi2) == 32:
+                        res["info_hash"] = pfd_base32_decode(hi2)
+            elif k == "dn":
+                res["name"] = pfd_url_decode(v)
+            elif k == "tr":
+                res["trackers"].append(pfd_url_decode(v))
+    return res
+
+def pfd_bt_pex_parse(payload):
+    var d = pfd_bt_dec(payload, 0)[0]
+    if type(d) == "dict" and d.has("added"):
+        var ab = bytes(d["added"])
+        var n = bytes_len(ab) // 6
+        var i = 0
+        while i < n:
+            var off = i * 6
+            var a1 = str(bytes_get(ab, off)) + "." + str(bytes_get(ab, off + 1))
+            var a2 = "." + str(bytes_get(ab, off + 2)) + "." + str(bytes_get(ab, off + 3))
+            var po = bytes_get(ab, off + 4) * 256 + bytes_get(ab, off + 5)
+            PFD_BT_PEX_PEERS.append({"ip": a1 + a2, "port": po})
+            i += 1
+
+def pfd_bt_send_pex(fd, pex_id, peers):
+    var compact = bytes("")
+    var n = 0
+    var i = 0
+    while i < len(peers):
+        var ip = str(peers[i]["ip"])
+        var parts = split(ip, ".")
+        if len(parts) == 4:
+            compact = bytes_concat(compact, int_to_bytes(int(parts[0]), 1))
+            compact = bytes_concat(compact, int_to_bytes(int(parts[1]), 1))
+            compact = bytes_concat(compact, int_to_bytes(int(parts[2]), 1))
+            compact = bytes_concat(compact, int_to_bytes(int(parts[3]), 1))
+            var po = int(peers[i]["port"])
+            compact = bytes_concat(compact, int_to_bytes(po // 256, 1))
+            compact = bytes_concat(compact, int_to_bytes(po % 256, 1))
+            n += 1
+        i += 1
+    var msg = {}
+    msg.set("added", compact)
+    msg.set("added.f", pfd_zeros(n))
+    msg.set("dropped", bytes(""))
+    var pl = bytes_concat(int_to_bytes(pex_id, 1), pfd_bt_enc(msg))
+    pfd_bt_send_msg(fd, 20, pl)
+
+def pfd_bt_ext_greet(fd):
+    var mm = {}
+    mm.set("ut_metadata", 1)
+    mm.set("ut_pex", 2)
+    var m = {}
+    m.set("m", mm)
+    var hp = bytes_concat(int_to_bytes(0, 1), pfd_bt_enc(m))
+    pfd_bt_send_msg(fd, 20, hp)
+
+def pfd_bt_ext_hello(fd):
+    pfd_bt_ext_greet(fd)
+    var res = {"ut_metadata": -1, "ut_pex": -1, "metadata_size": -1}
+    while true:
+        var msg = pfd_bt_read_msg(fd)
+        if msg["id"] == -1:
+            return res
+        if msg["id"] == 20:
+            var pl = msg["payload"]
+            if bytes_len(pl) >= 1 and bytes_get(pl, 0) == 0:
+                var d = pfd_bt_dec(bytes_slice(pl, 1, bytes_len(pl)), 0)[0]
+                if type(d) == "dict":
+                    if d.has("m"):
+                        var mp = d["m"]
+                        if type(mp) == "dict":
+                            if mp.has("ut_metadata"):
+                                res["ut_metadata"] = int(mp["ut_metadata"])
+                            if mp.has("ut_pex"):
+                                res["ut_pex"] = int(mp["ut_pex"])
+                    if d.has("metadata_size"):
+                        res["metadata_size"] = int(d["metadata_size"])
+                return res
+    return res
+
+def pfd_bt_get_metadata(fd, ih, peer_meta):
+    var my_meta_id = 1
+    var peer_ut = int(peer_meta["ut_metadata"])
+    var msize = int(peer_meta["metadata_size"])
+    if peer_ut < 0 or msize <= 0:
+        return {}
+    var npc = (msize + 16383) // 16384
+    var buf = bytes("")
+    var pce = 0
+    while pce < npc:
+        var req = {}
+        req.set("msg_type", 0)
+        req.set("piece", pce)
+        var pl2 = bytes_concat(int_to_bytes(peer_ut, 1), pfd_bt_enc(req))
+        pfd_bt_send_msg(fd, 20, pl2)
+        var got = false
+        while not got:
+            var rmsg = pfd_bt_read_msg(fd)
+            if rmsg["id"] == -1:
+                return {}
+            if rmsg["id"] == 20:
+                var pp2 = rmsg["payload"]
+                if bytes_len(pp2) >= 1 and bytes_get(pp2, 0) == my_meta_id:
+                    var dv = pfd_bt_dec(bytes_slice(pp2, 1, bytes_len(pp2)), 0)
+                    var dd = dv[0]
+                    var epos = dv[1]
+                    if type(dd) == "dict" and dd.has("msg_type"):
+                        if int(dd["msg_type"]) == 1 and int(dd["piece"]) == pce:
+                            var raw = bytes_slice(pp2, 1 + epos, bytes_len(pp2))
+                            buf = bytes_concat(buf, raw)
+                            got = true
+                        elif int(dd["msg_type"]) == 2:
+                            return {}
+                elif bytes_len(pp2) >= 1 and bytes_get(pp2, 0) == 2:
+                    pfd_bt_pex_parse(bytes_slice(pp2, 1, bytes_len(pp2)))
+        pce += 1
+    if to_lower(sha1(buf)) != to_lower(bytes_to_hex(ih)):
+        print("error: 元数据 sha1 不等于 info_hash")
+        return {}
+    return pfd_bt_dec(buf, 0)[0]
+
+def pfd_cmd_magnet(uri, out, dir):
+    if uri == "":
+        print("error: 缺少 magnet")
+        exit(1)
+    var mg = pfd_magnet_parse(uri)
+    var ih = mg["info_hash"]
+    if bytes_len(ih) != 20:
+        print("error: 无法解析 btih（支持 40 位十六进制或 32 位 base32）")
+        exit(1)
+    print("MAGNET info_hash=" + str(bytes_to_hex(ih)))
+    var hpid = sha1(str(now_ms()))
+    var pid = bytes("-PF0100-" + hpid[0:12])
+    var peers = pfd_dht_lookup(ih)
+    if len(peers) == 0 and len(mg["trackers"]) > 0:
+        peers = pfd_bt_peers(str(mg["trackers"][0]), ih, pid, 0)
+    print("peers=" + str(len(peers)))
+    if len(peers) == 0:
+        print("error: 无可用 peer")
+        exit(1)
+    var info = {}
+    var fd = -1
+    var i = 0
+    while i < len(peers):
+        fd = tcp_connect(str(peers[i]["ip"]), int(peers[i]["port"]))
+        if pfd_bt_handshake(fd, ih, pid):
+            print("handshake ok: " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
+            var peermeta = pfd_bt_ext_hello(fd)
+            PFD_PEER_PEX_ID = int(peermeta["ut_pex"])
+            if PFD_PEER_PEX_ID >= 0 and len(peers) > 0:
+                pfd_bt_send_pex(fd, PFD_PEER_PEX_ID, peers)
+            info = pfd_bt_get_metadata(fd, ih, peermeta)
+            if type(info) == "dict" and len(info) > 0:
+                break
+        tcp_close(fd)
+        fd = -1
+        i += 1
+    if fd < 0 or type(info) != "dict" or len(info) == 0:
+        print("error: 无法获取元数据（BEP9/10）")
+        exit(1)
+    var t = pfd_bt_from_info(info, ih, "")
+    var mh = "metadata ok: name=" + str(t["name"]) + " length=" + str(t["length"])
+    print(mh + " piece_len=" + str(t["piece_length"]))
+    tcp_close(fd)
+    var allp = []
+    var ai = 0
+    while ai < len(peers):
+        allp.append(peers[ai])
+        ai += 1
+    ai = 0
+    while ai < len(PFD_BT_PEX_PEERS):
+        allp.append(PFD_BT_PEX_PEERS[ai])
+        ai += 1
+    pfd_bt_download_blocks(allp, t, out, dir)
+

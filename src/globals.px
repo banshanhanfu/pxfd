@@ -1,0 +1,41 @@
+# ============================================================
+# pxfd —— PuXian Files Download
+# 入口：子命令分发（M1 get/version/help；M2 分段；M3 续传+校验；M4 配置）
+# 运行形态：px build 静态二进制（spawn 并发仅编译轨）
+# ============================================================
+
+# ---- 基础小工具 ----
+# ===== serve 进程内全局状态（任务表/序号/token）=====
+var PFD_JOBS = {}
+var PFD_SEQ = 0
+var PFD_TOKEN = ""
+var PFD_WS_ON = false
+var PFD_HDRS = {}
+var PFD_OPTS = {}
+var PFD_BT_DHT = false
+var PFD_BT_NODES = []
+var PFD_BT_ANNOUNCE = false
+var PFD_DHT_TOKENS = []
+var PFD_HLS_LIVE = false
+var PFD_HLS_SECS = 0
+var PFD_HLS_MAXPOLLS = 60
+var PFD_DHT_ID = bytes("")
+var PFD_DHT_RT = []
+var PFD_BT_DHT_VERBOSE = false
+var PFD_PEER_PEX_ID = -1
+var PFD_BT_PEX_PEERS = []
+var PFD_DHTN_RT = []
+var PFD_DHTN_PEERS = {}
+var PFD_DHTN_SECRET = bytes("")
+var PFD_BT_STEAL_MS = 0
+var PFD_BT_RATE = 0
+var PFD_BT_TIMEOUT = 15000
+var PFD_BT_SEED = false
+var PFD_BT_SEED_PORT = 6881
+var PFD_BT_SEED_TIME = 0
+var PFD_GLOBAL_OPTS = {}
+PFD_GLOBAL_OPTS.set("dir", ".")
+PFD_GLOBAL_OPTS.set("max-concurrent-downloads", "5")
+PFD_GLOBAL_OPTS.set("max-overall-download-limit", "0")
+PFD_GLOBAL_OPTS.set("max-overall-upload-limit", "0")
+PFD_GLOBAL_OPTS.set("continue", "true")

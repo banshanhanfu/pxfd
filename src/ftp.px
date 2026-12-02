@@ -1,0 +1,116 @@
+def pfd_ftp_readline(fd):
+    var line = ""
+    while true:
+        var c = tcp_recv(fd, 1)
+        if len(c) == 0:
+            return line
+        line = line + c
+        if c == "\n":
+            return line
+    return line
+
+def pfd_ftp_cmd(fd, cmd):
+    tcp_send(fd, cmd + "\r\n")
+    var line = pfd_ftp_readline(fd)
+    if len(line) >= 4 and line[3] == "-":
+        var code = line[0:3]
+        while true:
+            line = pfd_ftp_readline(fd)
+            if len(line) == 0:
+                return pfd_trim(line)
+            if len(line) >= 4 and line[0:3] == code and line[3] == " ":
+                return pfd_trim(line)
+    return pfd_trim(line)
+
+def pfd_ftp_parse(url):
+    var u = url
+    var i = pfd_find(u, "ftp://")
+    if i == 0:
+        u = u[6:len(u)]
+    var slash = pfd_find(u, "/")
+    var auth = u
+    var path = "/"
+    if slash >= 0:
+        auth = u[0:slash]
+        path = u[slash:len(u)]
+    var user = "anonymous"
+    var pass = "anonymous@"
+    var at = pfd_find(auth, "@")
+    if at >= 0:
+        var ui = auth[0:at]
+        auth = auth[at + 1:len(auth)]
+        var ci = pfd_find(ui, ":")
+        if ci >= 0:
+            user = ui[0:ci]
+            pass = ui[ci + 1:len(ui)]
+        else:
+            user = ui
+    var host = auth
+    var port = 21
+    var colon = -1
+    var j = len(auth) - 1
+    while j >= 0:
+        if auth[j] == ":":
+            colon = j
+            j = -1
+        j -= 1
+    if colon >= 0:
+        host = auth[0:colon]
+        port = int(auth[colon + 1:len(auth)])
+    return {"host": host, "port": port, "user": user, "pass": pass, "path": path}
+
+def pfd_cmd_ftp(url, out, dir):
+    if url == "":
+        print("error: 缺少 URL")
+        exit(1)
+    var u = pfd_ftp_parse(url)
+    print("FTP " + str(u["user"]) + "@" + str(u["host"]) + ":" + str(u["port"]) + str(u["path"]))
+    var fd = tcp_connect(str(u["host"]), int(u["port"]))
+    var g = pfd_ftp_readline(fd)
+    if not starts_with(g, "220"):
+        print("error: FTP 握手: " + pfd_trim(g))
+        exit(1)
+    var r1 = pfd_ftp_cmd(fd, "USER " + str(u["user"]))
+    if starts_with(r1, "331"):
+        pfd_ftp_cmd(fd, "PASS " + str(u["pass"]))
+    pfd_ftp_cmd(fd, "TYPE I")
+    var pl = pfd_ftp_cmd(fd, "PASV")
+    var lp = pfd_find(pl, "(")
+    var rp = pfd_find(pl, ")")
+    var nums = []
+    if lp >= 0 and rp > lp:
+        var parts = split(pfd_trim(pl[lp + 1:rp]), ",")
+        for p in parts:
+            nums.append(int(pfd_trim(p)))
+    if len(nums) < 6:
+        print("error: PASV 解析失败: " + pl)
+        exit(1)
+    var dhost = str(nums[0]) + "." + str(nums[1]) + "." + str(nums[2]) + "." + str(nums[3])
+    var dport = nums[4] * 256 + nums[5]
+    var dfd = tcp_connect(dhost, dport)
+    var retr = pfd_ftp_cmd(fd, "RETR " + str(u["path"]))
+    if not starts_with(retr, "150") and not starts_with(retr, "125"):
+        print("error: RETR " + retr)
+        tcp_close(dfd)
+        tcp_close(fd)
+        exit(1)
+    var acc = bytes("")
+    while true:
+        var c = tcp_recv(dfd, 65536)
+        if len(c) == 0:
+            break
+        acc = bytes_concat(acc, bytes(c))
+    tcp_close(dfd)
+    pfd_ftp_readline(fd)
+    pfd_ftp_cmd(fd, "QUIT")
+    tcp_close(fd)
+    var name = out
+    if name == "":
+        name = pfd_basename_url(str(u["path"]))
+    name = pfd_sanitize(name)
+    var path = pfd_join(dir, name)
+    write_bytes(path, acc)
+    print("saved " + path + " (" + str(bytes_len(acc)) + " bytes)")
+
+
+# ================= M11a：BitTorrent 基础（bencode / .torrent / HTTP tracker）=================

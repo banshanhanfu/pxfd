@@ -1,0 +1,279 @@
+def pfd_be32(b, off):
+    var a = bytes_get(b, off) * 16777216 + bytes_get(b, off + 1) * 65536
+    return a + bytes_get(b, off + 2) * 256 + bytes_get(b, off + 3)
+
+def pfd_node_id():
+    var mix = str(now_ms()) + str(random_int(1000000)) + str(random_int(1000000))
+    return pfd_hex_to_bytes(sha1(mix))
+
+def pfd_krpc(ip, port, qname, qargs):
+    var sock = udp_open()
+    var q = {}
+    q.set("t", bytes("pf"))
+    q.set("y", bytes("q"))
+    q.set("q", bytes(qname))
+    q.set("a", qargs)
+    udp_send(sock, ip, port, pfd_bt_enc(q))
+    var resp = udp_recv(sock, 1500)
+    udp_close(sock)
+    if resp == null:
+        return {}
+    var r = pfd_bt_dec(bytes(resp["data"]), 0)[0]
+    if type(r) == "dict" and r.has("r"):
+        return r["r"]
+    return {}
+
+def pfd_dht_parse_nodes(nb):
+    var out = []
+    var n = bytes_len(nb) // 26
+    var i = 0
+    while i < n:
+        var off = i * 26
+        var a1 = str(bytes_get(nb, off + 20)) + "." + str(bytes_get(nb, off + 21))
+        var a2 = "." + str(bytes_get(nb, off + 22)) + "." + str(bytes_get(nb, off + 23))
+        var ip = a1 + a2
+        var po = bytes_get(nb, off + 24) * 256 + bytes_get(nb, off + 25)
+        out.append({"ip": ip, "port": po})
+        i += 1
+    return out
+
+def pfd_dht_values(vs):
+    var peers = []
+    if type(vs) != "list":
+        return peers
+    for v in vs:
+        var pb = bytes(v)
+        if bytes_len(pb) >= 6:
+            var a1 = str(bytes_get(pb, 0)) + "." + str(bytes_get(pb, 1))
+            var a2 = "." + str(bytes_get(pb, 2)) + "." + str(bytes_get(pb, 3))
+            var ptx = bytes_get(pb, 4) * 256 + bytes_get(pb, 5)
+            peers.append({"ip": a1 + a2, "port": ptx})
+    return peers
+
+def pfd_xor(a, b):
+    var out = bytes("")
+    var i = 0
+    while i < 20:
+        out = bytes_concat(out, int_to_bytes(bytes_get(a, i) ^ bytes_get(b, i), 1))
+        i += 1
+    return out
+
+def pfd_lz(x):
+    var i = 0
+    while i < 20:
+        var by = bytes_get(x, i)
+        if by != 0:
+            var bit = 0
+            while bit < 8:
+                if (by & (128 >> bit)) != 0:
+                    return i * 8 + bit
+                bit += 1
+            return i * 8 + 8
+        i += 1
+    return 160
+
+def pfd_cmp_bytes(a, b):
+    var i = 0
+    while i < 20:
+        var x = bytes_get(a, i)
+        var y = bytes_get(b, i)
+        if x < y:
+            return -1
+        if x > y:
+            return 1
+        i += 1
+    return 0
+
+def pfd_xor_cmp(target, a, b):
+    return pfd_cmp_bytes(pfd_xor(target, a), pfd_xor(target, b))
+
+def pfd_dht_ensure_id():
+    if bytes_len(PFD_DHT_ID) != 20:
+        PFD_DHT_ID = pfd_node_id()
+
+def pfd_dht_rt_add(nid, ip, port):
+    if bytes_len(nid) != 20:
+        return
+    var idx = pfd_lz(pfd_xor(PFD_DHT_ID, nid))
+    if idx > 159:
+        idx = 159
+    while len(PFD_DHT_RT) <= idx:
+        PFD_DHT_RT.append([])
+    var bucket = PFD_DHT_RT[idx]
+    var i = 0
+    while i < len(bucket):
+        if str(bucket[i]["ip"]) == str(ip) and int(bucket[i]["port"]) == int(port):
+            return
+        i += 1
+    if len(bucket) < 8:
+        bucket.append({"id": nid, "ip": ip, "port": port})
+
+def pfd_dht_rt_nodes():
+    var out = []
+    var i = 0
+    while i < len(PFD_DHT_RT):
+        var b = PFD_DHT_RT[i]
+        var j = 0
+        while j < len(b):
+            out.append(b[j])
+            j += 1
+        i += 1
+    return out
+
+def pfd_dht_parse_nodes_id(nb):
+    var out = []
+    var n = bytes_len(nb) // 26
+    var i = 0
+    while i < n:
+        var off = i * 26
+        var nid = bytes_slice(nb, off, off + 20)
+        var a1 = str(bytes_get(nb, off + 20)) + "." + str(bytes_get(nb, off + 21))
+        var a2 = "." + str(bytes_get(nb, off + 22)) + "." + str(bytes_get(nb, off + 23))
+        var po = bytes_get(nb, off + 24) * 256 + bytes_get(nb, off + 25)
+        out.append({"id": nid, "ip": a1 + a2, "port": po})
+        i += 1
+    return out
+
+def pfd_dht_find_node(ip, port, target):
+    var qa = {}
+    qa.set("id", PFD_DHT_ID)
+    qa.set("target", target)
+    var r = pfd_krpc(ip, port, "find_node", qa)
+    if type(r) == "dict" and r.has("nodes"):
+        return pfd_dht_parse_nodes_id(bytes(r["nodes"]))
+    return []
+
+def pfd_dht_refresh():
+    var rounds = 0
+    while rounds < 2:
+        var target = pfd_node_id()
+        var cand = pfd_dht_rt_nodes()
+        if len(cand) == 0:
+            return
+        var picked = 0
+        while picked < 3:
+            var besti = -1
+            var k = 0
+            while k < len(cand):
+                if besti < 0:
+                    besti = k
+                else:
+                    if pfd_xor_cmp(target, cand[k]["id"], cand[besti]["id"]) < 0:
+                        besti = k
+                k += 1
+            if besti < 0:
+                break
+            var nd = cand[besti]
+            var nc = []
+            var m = 0
+            while m < len(cand):
+                if m != besti:
+                    nc.append(cand[m])
+                m += 1
+            cand = nc
+            var ns = pfd_dht_find_node(str(nd["ip"]), int(nd["port"]), target)
+            var j = 0
+            while j < len(ns):
+                pfd_dht_rt_add(ns[j]["id"], ns[j]["ip"], ns[j]["port"])
+                j += 1
+            picked += 1
+        rounds += 1
+
+def pfd_dht_lookup(ih):
+    pfd_dht_ensure_id()
+    var seeds = PFD_BT_NODES
+    if len(seeds) == 0:
+        seeds = ["router.bittorrent.com:6881",
+            "dht.transmissionbt.com:6881", "router.utorrent.com:6881"]
+    var si = 0
+    while si < len(seeds):
+        var hp = str(seeds[si])
+        var ci = pfd_find(hp, ":")
+        if ci > 0:
+            var ns = pfd_dht_find_node(hp[0:ci], int(hp[ci + 1:len(hp)]), PFD_DHT_ID)
+            var ni = 0
+            while ni < len(ns):
+                pfd_dht_rt_add(ns[ni]["id"], ns[ni]["ip"], ns[ni]["port"])
+                ni += 1
+        si += 1
+    pfd_dht_refresh()
+    var cand = pfd_dht_rt_nodes()
+    if len(cand) == 0:
+        return []
+    if PFD_BT_DHT_VERBOSE:
+        print("  RT nodes=" + str(len(cand)) + " buckets=" + str(len(PFD_DHT_RT)))
+    var queried = {}
+    var peers = []
+    var rounds = 0
+    while rounds < 16:
+        var picked = 0
+        var progress = false
+        while picked < 3:
+            var besti = -1
+            var k = 0
+            while k < len(cand):
+                var caddr = str(cand[k]["ip"]) + ":" + str(cand[k]["port"])
+                if not queried.has(caddr):
+                    if besti < 0:
+                        besti = k
+                    else:
+                        if pfd_xor_cmp(ih, cand[k]["id"], cand[besti]["id"]) < 0:
+                            besti = k
+                k += 1
+            if besti < 0:
+                break
+            var nd = cand[besti]
+            var addr = str(nd["ip"]) + ":" + str(nd["port"])
+            queried.set(addr, true)
+            picked += 1
+            progress = true
+            if PFD_BT_DHT_VERBOSE:
+                print("  query " + addr)
+            var qa = {}
+            qa.set("id", PFD_DHT_ID)
+            qa.set("info_hash", ih)
+            var r = pfd_krpc(str(nd["ip"]), int(nd["port"]), "get_peers", qa)
+            if type(r) == "dict":
+                if r.has("values"):
+                    var ps = pfd_dht_values(r["values"])
+                    var pj = 0
+                    while pj < len(ps):
+                        peers.append(ps[pj])
+                        pj += 1
+                if r.has("token"):
+                    var tk0 = {"ip": nd["ip"], "port": nd["port"], "token": bytes(r["token"])}
+                    PFD_DHT_TOKENS.append(tk0)
+                if r.has("nodes"):
+                    var ch = pfd_dht_parse_nodes_id(bytes(r["nodes"]))
+                    var cj = 0
+                    while cj < len(ch):
+                        pfd_dht_rt_add(ch[cj]["id"], ch[cj]["ip"], ch[cj]["port"])
+                        var caddr2 = str(ch[cj]["ip"]) + ":" + str(ch[cj]["port"])
+                        if not queried.has(caddr2):
+                            cand.append(ch[cj])
+                        cj += 1
+        if not progress:
+            break
+        rounds += 1
+    return peers
+
+def pfd_dht_announce(ih, port):
+    var i = 0
+    while i < len(PFD_DHT_TOKENS):
+        var tk = PFD_DHT_TOKENS[i]
+        var qa = {}
+        qa.set("id", pfd_node_id())
+        qa.set("info_hash", ih)
+        qa.set("port", port)
+        qa.set("token", tk["token"])
+        qa.set("implied_port", 1)
+        var q = {}
+        q.set("t", bytes("pf"))
+        q.set("y", bytes("q"))
+        q.set("q", bytes("announce_peer"))
+        q.set("a", qa)
+        var sock = udp_open()
+        udp_send(sock, str(tk["ip"]), int(tk["port"]), pfd_bt_enc(q))
+        udp_close(sock)
+        i += 1
+

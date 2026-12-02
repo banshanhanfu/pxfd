@@ -1,0 +1,141 @@
+def pfd_bitfield_all(npieces):
+    var nb = (npieces + 7) // 8
+    var out = pfd_zeros(nb)
+    var i = 0
+    while i < npieces:
+        var by = i // 8
+        var bit = 7 - (i % 8)
+        var cur = bytes_get(out, by)
+        out = bytes_set(out, by, cur | (1 << bit))
+        i += 1
+    return out
+
+def pfd_bt_tracker_announce(announce, ih, pid, port, left):
+    var sep = "?"
+    if pfd_find(announce, "?") >= 0:
+        sep = "&"
+    var u1 = "info_hash=" + pfd_url_enc_bytes(ih)
+    var u2 = "&peer_id=" + pfd_url_enc_bytes(pid) + "&port=" + str(port)
+    var u3 = "&uploaded=0&downloaded=0&left=" + str(left) + "&event=started&compact=1"
+    http_request(announce + sep + u1 + u2 + u3, "GET")
+
+def pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid):
+    var hs = pfd_tcp_readn(cfd, 68)
+    if bytes_len(hs) < 68:
+        tcp_close(cfd)
+        return
+    if bytes_get(hs, 0) != 19:
+        tcp_close(cfd)
+        return
+    var rih = bytes_slice(hs, 28, 48)
+    if bytes_to_hex(rih) != bytes_to_hex(ih):
+        tcp_close(cfd)
+        return
+    var rp = int_to_bytes(19, 1)
+    rp = bytes_concat(rp, bytes("BitTorrent protocol"))
+    rp = bytes_concat(rp, int_to_bytes(0, 8))
+    rp = bytes_concat(rp, ih)
+    rp = bytes_concat(rp, ourpid)
+    tcp_send(cfd, rp)
+    pfd_bt_send_msg(cfd, 5, pfd_bitfield_all(npieces))
+    while true:
+        var m = pfd_bt_read_msg(cfd)
+        if m["id"] == -1:
+            break
+        if m["id"] == 2:
+            pfd_bt_send_msg(cfd, 1, bytes(""))
+        elif m["id"] == 6:
+            var pay = m["payload"]
+            var idx = pfd_be32(pay, 0)
+            var beg = pfd_be32(pay, 4)
+            var ln = pfd_be32(pay, 8)
+            var off = idx * plen + beg
+            if off + ln <= bytes_len(fb):
+                var data = bytes_slice(fb, off, off + ln)
+                var pm = bytes_concat(int_to_bytes(idx, 4), int_to_bytes(beg, 4))
+                pm = bytes_concat(pm, data)
+                pfd_bt_send_msg(cfd, 7, pm)
+    tcp_close(cfd)
+
+def pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid):
+    var lfd = tcp_listen(port)
+    while true:
+        var cfd = tcp_accept(lfd)
+        spawn pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid)
+
+def pfd_bt_start_seed(t, out, dir, port, seedtime):
+    if not t["is_single"]:
+        print("seed: 仅支持单文件种子，跳过做种")
+        return
+    var name = out
+    if name == "":
+        name = pfd_sanitize(str(t["name"]))
+    var path = pfd_join(dir, name)
+    if not exists(path):
+        print("seed: 文件不存在 " + path)
+        return
+    var fb = read_bytes(path)
+    var ih = t["info_hash"]
+    var plen = int(t["piece_length"])
+    var length = int(t["length"])
+    var npieces = (length + plen - 1) // plen
+    var hpid = sha1(str(now_ms()))
+    var ourpid = bytes("-PF0100-" + hpid[0:12])
+    if str(t["announce"]) != "":
+        pfd_bt_tracker_announce(str(t["announce"]), ih, ourpid, port, 0)
+        print("seed: tracker announce port=" + str(port))
+    if len(PFD_DHT_TOKENS) == 0 and len(PFD_BT_NODES) > 0:
+        pfd_dht_lookup(ih)
+    if len(PFD_DHT_TOKENS) > 0:
+        pfd_dht_announce(ih, port)
+        print("seed: DHT announce_peer port=" + str(port) + " nodes=" + str(len(PFD_DHT_TOKENS)))
+    print("seeding on tcp/" + str(port) + " (" + str(npieces) + " pieces)")
+    spawn pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid)
+    if seedtime > 0:
+        sleep(seedtime * 1000)
+        print("seeding stop after " + str(seedtime) + "s")
+        exit(0)
+    print("seeding forever (Ctrl-C to stop)")
+    while true:
+        sleep(100000)
+
+def pfd_cmd_bt(torrent_path, out, dir):
+    if torrent_path == "":
+        print("error: 缺少 .torrent 路径")
+        exit(1)
+    if not exists(torrent_path):
+        print("error: 文件不存在: " + torrent_path)
+        exit(1)
+    var b = read_bytes(torrent_path)
+    var t = pfd_bt_torrent(b)
+    var hdr = "torrent name=" + str(t["name"]) + " length=" + str(t["length"])
+    print(hdr + " piece_len=" + str(t["piece_length"]))
+    print("info_hash=" + str(bytes_to_hex(t["info_hash"])))
+    var hpid = sha1(str(now_ms()))
+    var pid = bytes("-PF0100-" + hpid[0:12])
+    var peers = []
+    if str(t["announce"]) != "" and not PFD_BT_DHT:
+        peers = pfd_bt_peers(str(t["announce"]), t["info_hash"], pid, int(t["length"]))
+    if len(peers) == 0 or PFD_BT_DHT:
+        print("DHT get_peers (multi-hop) ...")
+        var dp = pfd_dht_lookup(t["info_hash"])
+        var di = 0
+        while di < len(dp):
+            peers.append(dp[di])
+            di += 1
+    print("peers=" + str(len(peers)))
+    var i = 0
+    while i < len(peers):
+        print("  peer " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
+        i += 1
+    if len(peers) == 0:
+        print("error: tracker 无可用 peer")
+        exit(1)
+    print("multi-peer download: " + str(len(peers)) + " peers")
+    pfd_bt_download_blocks(peers, t, out, dir)
+    if PFD_BT_DHT and PFD_BT_ANNOUNCE:
+        pfd_dht_announce(t["info_hash"], PFD_BT_SEED_PORT)
+        print("DHT announce_peer sent to " + str(len(PFD_DHT_TOKENS)) + " nodes")
+    if PFD_BT_SEED:
+        pfd_bt_start_seed(t, out, dir, PFD_BT_SEED_PORT, PFD_BT_SEED_TIME)
+

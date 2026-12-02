@@ -76,3 +76,13 @@ docs/           # 分析 + MVP 规格
 - **DHT 加入/退出**：路由表为进程内临时表（一次性 CLI），退出即释放；非常驻节点，故无持久化/graceful leave。
 - **bt 的 PEX 为接收优先**：下载中解析对端 PEX 学习 peer；主动发送 PEX 主要在 magnet 流程中触发。
 - **慢块抢占 / 超时回收**：①claim 时间戳 + 空闲 peer 抢占（`--steal-ms`，冗余竞赛去重）；②**连接级读超时**用 `tcp_recv_ex`+`SO_RCVTIMEO`（`--bt-timeout`）：worker 读超时即视对端停摆，释放其在途块 claim 并退出，供其他 peer 接手（单 peer 停摆会快速报错而非挂起）。
+
+## 源码结构（按功能拆分，入口仍 `px build src/main.px`）
+PuXian 的 `import "x.px"` 为「递归包含、按路径去重、同一全局作用域」，故按功能物理拆分；`main.px` import 全部模块，函数共享同一作用域：
+- `globals.px` 全部 PFD_* 全局状态
+- `core.px` 基础工具 + 配置加载
+- `rpc.px` job 管理 + aria2 JSON-RPC + serve/WS 通知
+- `hls.px` / `dash.px` / `metalink.px` / `ftp.px` 各协议下载
+- `bt_core.px` bencode / .torrent / tracker；`dht.px` Kademlia 客户端
+- `bt_transport.px` peer wire / magnet / PEX / 元数据；`bt_sched.px` 块级调度（多 peer/抢占/超时/限速）
+- `seed.px` 做种；`dhtnode.px` 常驻 DHT 节点；`main.px` usage + 子命令分发
