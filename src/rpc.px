@@ -183,6 +183,184 @@ def pfd_add_uri(uris, opts):
     pfd_notify("aria2.onDownloadStart", gid)
     return gid
 
+def pfd_job_bt_run(job, t):
+    var name = pfd_sanitize(str(t["name"]))
+    var path = pfd_join(str(job["dir"]), name)
+    job["_path"] = path
+    job["files"] = [{"path": path, "uris": []}]
+    if not t["is_single"]:
+        job["status"] = "error"
+        job["errorCode"] = 1
+        return
+    var length = int(t["length"])
+    var ih = t["info_hash"]
+    var plen = int(t["piece_length"])
+    var pieces = t["pieces"]
+    var npieces = (length + plen - 1) // plen
+    job["totalLength"] = length
+    var hpid = sha1(str(now_ms()))
+    var pid = bytes("-PF0100-" + hpid[0:12])
+    var peers = []
+    if str(t["announce"]) != "":
+        peers = pfd_bt_peers(str(t["announce"]), ih, pid, length)
+    if len(peers) == 0:
+        job["status"] = "error"
+        job["errorCode"] = 3
+        return
+    var fd = tcp_connect(str(peers[0]["ip"]), int(peers[0]["port"]))
+    pfd_tcp_set_timeout(fd, PFD_BT_TIMEOUT)
+    if not pfd_bt_handshake(fd, ih, pid):
+        tcp_close(fd)
+        job["status"] = "error"
+        job["errorCode"] = 2
+        return
+    pfd_bt_ext_greet(fd)
+    pfd_bt_send_msg(fd, 2, bytes(""))
+    var unchoked = false
+    while true:
+        var m = pfd_bt_read_msg(fd)
+        if m["id"] == -1:
+            break
+        if m["id"] == 1:
+            unchoked = true
+            break
+    if not unchoked:
+        tcp_close(fd)
+        job["status"] = "error"
+        job["errorCode"] = 2
+        return
+    var filebytes = bytes("")
+    var pi = 0
+    var okall = true
+    while pi < npieces:
+        if job["_cancel"]:
+            tcp_close(fd)
+            return
+        while job["_paused"] and not job["_cancel"]:
+            sleep(50)
+        var pstart = pi * plen
+        var tp = plen
+        if pstart + tp > length:
+            tp = length - pstart
+        var pbuf = bytes("")
+        var begin = 0
+        var bad = false
+        while begin < tp:
+            var reql = 16384
+            if begin + reql > tp:
+                reql = tp - begin
+            var req = bytes_concat(int_to_bytes(pi, 4), int_to_bytes(begin, 4))
+            req = bytes_concat(req, int_to_bytes(reql, 4))
+            pfd_bt_send_msg(fd, 6, req)
+            var got = false
+            while not got:
+                var mm = pfd_bt_read_msg(fd)
+                if mm["id"] == -1:
+                    bad = true
+                    got = true
+                elif mm["id"] == 7:
+                    var midx = pfd_be32(mm["payload"], 0)
+                    var mbeg = pfd_be32(mm["payload"], 4)
+                    var db = bytes_slice(mm["payload"], 8, bytes_len(mm["payload"]))
+                    if midx == pi and mbeg == begin:
+                        pbuf = bytes_concat(pbuf, db)
+                        begin = begin + bytes_len(db)
+                        got = true
+        if bad:
+            okall = false
+            break
+        var ph = to_lower(sha1(pbuf))
+        var ex = to_lower(bytes_to_hex(bytes_slice(pieces, pi * 20, pi * 20 + 20)))
+        if ph != ex:
+            okall = false
+            break
+        filebytes = bytes_concat(filebytes, pbuf)
+        job["completedLength"] = bytes_len(filebytes)
+        pi += 1
+    tcp_close(fd)
+    if not okall or bytes_len(filebytes) != length:
+        job["status"] = "error"
+        job["errorCode"] = 1
+        return
+    write_bytes(path, filebytes)
+    job["downloadSpeed"] = 0
+    job["status"] = "complete"
+
+def pfd_job_bt_wrap(job, t):
+    pfd_job_bt_run(job, t)
+    if str(job["status"]) == "complete":
+        pfd_notify("aria2.onBtDownloadComplete", job["gid"])
+        pfd_notify("aria2.onDownloadComplete", job["gid"])
+    elif str(job["status"]) == "error":
+        pfd_notify("aria2.onDownloadError", job["gid"])
+
+def pfd_add_torrent(b64, opts):
+    var dir = "."
+    if type(opts) == "dict" and opts.has("dir"):
+        dir = str(opts["dir"])
+    var tb = bytes(base64_decode(str(b64)))
+    var t = pfd_bt_torrent(tb)
+    var gid = pfd_gid()
+    var job = {"gid": gid, "status": "active", "totalLength": 0, "completedLength": 0,
+        "downloadSpeed": 0, "errorCode": 0, "dir": dir, "_path": "", "_conns": 1,
+        "_min_split": 0, "_paused": false, "_cancel": false, "uris": [],
+        "files": [{"path": "", "uris": []}], "_opts": opts, "_type": "bt"}
+    PFD_JOBS.set(gid, job)
+    spawn pfd_job_bt_wrap(job, t)
+    pfd_notify("aria2.onDownloadStart", gid)
+    return gid
+
+def pfd_job_metalink_wrap(job, txt):
+    var doc = xml_parse(txt)
+    var files = []
+    var cs = doc["children"]
+    var ci = 0
+    while ci < len(cs):
+        if str(cs[ci]["name"]) == "file":
+            files.append(cs[ci])
+        ci += 1
+    if len(files) == 0:
+        job["status"] = "error"
+        job["errorCode"] = 1
+        return
+    var f = files[0]
+    var info = pfd_metalink_info(f)
+    var urls = pfd_metalink_urls(f)
+    var name = pfd_sanitize(str(info["name"]))
+    var path = pfd_join(str(job["dir"]), name)
+    job["_path"] = path
+    job["files"] = [{"path": path, "uris": []}]
+    if len(urls) == 0:
+        job["status"] = "error"
+        job["errorCode"] = 1
+        return
+    var ok = pfd_try_download(str(urls[0]), path, 1, 0)
+    if ok:
+        var sz = int(file_size(path))
+        job["totalLength"] = sz
+        job["completedLength"] = sz
+        job["status"] = "complete"
+        pfd_notify("aria2.onDownloadComplete", job["gid"])
+    else:
+        job["status"] = "error"
+        job["errorCode"] = 1
+        pfd_notify("aria2.onDownloadError", job["gid"])
+
+def pfd_add_metalink(b64, opts):
+    var dir = "."
+    if type(opts) == "dict" and opts.has("dir"):
+        dir = str(opts["dir"])
+    var txt = base64_decode(str(b64))
+    var gid = pfd_gid()
+    var job = {"gid": gid, "status": "active", "totalLength": 0, "completedLength": 0,
+        "downloadSpeed": 0, "errorCode": 0, "dir": dir, "_path": "", "_conns": 1,
+        "_min_split": 0, "_paused": false, "_cancel": false, "uris": [],
+        "files": [{"path": "", "uris": []}], "_opts": opts, "_type": "metalink"}
+    PFD_JOBS.set(gid, job)
+    spawn pfd_job_metalink_wrap(job, txt)
+    pfd_notify("aria2.onDownloadStart", gid)
+    return gid
+
 def pfd_jobs_list(kind):
     var out = []
     for gid in PFD_JOBS.keys():
@@ -233,7 +411,7 @@ def pfd_allowed_methods():
         "aria2.getServers", "aria2.getOption", "aria2.changeOption",
         "aria2.getGlobalOption", "aria2.changeGlobalOption", "aria2.getGlobalStat",
         "aria2.getVersion", "aria2.getSessionInfo", "aria2.purgeDownloadResult",
-        "aria2.removeDownloadResult", "aria2.changeUri", "aria2.saveSession", "aria2.shutdown",
+        "aria2.removeDownloadResult", "aria2.changeUri", "aria2.addTorrent", "aria2.addMetalink", "aria2.saveSession", "aria2.shutdown",
         "aria2.forceShutdown", "system.multicall", "system.listMethods",
         "system.listNotifications"]
 
@@ -296,6 +474,20 @@ def pfd_rpc_one(obj):
         if len(args) >= 2 and type(args[1]) == "dict":
             opts = args[1]
         return pfd_rpc_ok(id, pfd_add_uri(uris, opts))
+    if m == "addTorrent":
+        if len(args) < 1:
+            return pfd_rpc_err(id, 1, "addTorrent needs base64 torrent")
+        var topts = {}
+        if len(args) >= 2 and type(args[1]) == "dict":
+            topts = args[1]
+        return pfd_rpc_ok(id, pfd_add_torrent(str(args[0]), topts))
+    if m == "addMetalink":
+        if len(args) < 1:
+            return pfd_rpc_err(id, 1, "addMetalink needs base64 metalink")
+        var mopts = {}
+        if len(args) >= 2 and type(args[1]) == "dict":
+            mopts = args[1]
+        return pfd_rpc_ok(id, pfd_add_metalink(str(args[0]), mopts))
     if m == "tellStatus":
         if len(args) < 1:
             return pfd_rpc_err(id, 1, "tellStatus needs gid")

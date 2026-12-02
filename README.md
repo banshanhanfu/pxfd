@@ -45,6 +45,7 @@
 - [x] M29 BT 做种（seeding，开关 `--seed`）：下载完成后 tcp_listen 响应 peer 握手/interested/unchoke/request/piece；tracker/DHT announce；`--seed-port`/`--seed-time`；单文件
 - [x] M30 `max-overall-download-limit` 对 HTTP(RPC) 任务真正生效（聚合令牌桶节流，changeGlobalOption 即时生效）
 - [x] M31 内置 Web UI 仪表盘（`GET /` 返回 HTML+JS：全局统计/任务列表/进度条/添加 URL/暂停继续删除，每秒刷新）+ aria2 兼容（tellStopped/tellWaiting 分页、changeUri、通知项补齐）
+- [x] M32 aria2.addTorrent / addMetalink（base64 入参）接入 RPC 任务表（非致命运行器，不进 CLI 的 exit 路径；BT 单文件+tracker；Metalink 取首个 file/url）
 
 ## 构建与运行
 
