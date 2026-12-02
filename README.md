@@ -25,6 +25,7 @@
 - [ ] SFTP（PuXian 无 SSH 内建，缺口 PX-009）
 - [x] M11a BitTorrent 基础：bencode 编解码 + .torrent 解析 + info_hash + HTTP tracker announce
 - [x] M11b BitTorrent peer wire 下载（握手/interested/unchoke/request/piece + 分块 sha1 校验，单文件）
+- [x] M12 请求头 / UA / Referer / Cookie + 超时·重试·代理（`get`，配置与 CLI 均可）
 
 ## 构建与运行
 

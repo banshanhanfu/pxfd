@@ -10,6 +10,8 @@ var PFD_JOBS = {}
 var PFD_SEQ = 0
 var PFD_TOKEN = ""
 var PFD_WS_ON = false
+var PFD_HDRS = {}
+var PFD_OPTS = {}
 
 def pfd_find(s, sub):
     var n = len(s)
@@ -161,9 +163,17 @@ def pfd_cr_total(cr):
         return -1
     return int(t)
 
+def pfd_merge_hdr(extra):
+    var d = {}
+    for k in PFD_HDRS.keys():
+        d.set(str(k), str(PFD_HDRS[k]))
+    for k in extra.keys():
+        d.set(str(k), str(extra[k]))
+    return d
+
 def pfd_probe(url):
     var out = {"ok": false, "ranges": false, "size": -1, "status": 0, "etag": ""}
-    var r = http_request(url, "GET", null, {"Range": "bytes=0-0"})
+    var r = http_request(url, "GET", null, pfd_merge_hdr({"Range": "bytes=0-0"}), PFD_OPTS)
     var st = int(r["status"])
     out["status"] = st
     if st == 206:
@@ -219,7 +229,7 @@ def pfd_load_ctrl(ctrl, url, size, chunk, n, etag):
 # ---- 分片 worker ----
 def pfd_seg_worker(url, path, start, end, idx, state):
     var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
-    var r = http_request(url, "GET", null, hh)
+    var r = http_request(url, "GET", null, pfd_merge_hdr(hh), PFD_OPTS)
     var st = int(r["status"])
     if st != 206 and st != 200:
         state.set("s" + str(idx), "err:http " + str(st))
@@ -345,7 +355,7 @@ def pfd_cmd_get(url, out_path, dir, conns, min_split, ck_algo, ck_hex):
             exit(1)
         print("saved " + path + " (" + str(file_size(path)) + " bytes, " + str(conns) + " conns)")
     else:
-        var r = http_request(url, "GET")
+        var r = http_request(url, "GET", null, PFD_HDRS, PFD_OPTS)
         var st = int(r["status"])
         if st < 200 or st >= 300:
             print("error: HTTP " + str(st))
@@ -1807,6 +1817,37 @@ def main():
                     ck = a[i]
             elif starts_with(t, "--checksum="):
                 ck = t[11:len(t)]
+            elif t == "--header":
+                i += 1
+                if i < len(a):
+                    var hv = a[i]
+                    var ci2 = pfd_find(hv, ":")
+                    if ci2 > 0:
+                        PFD_HDRS.set(pfd_trim(hv[0:ci2]), pfd_trim(hv[ci2 + 1:len(hv)]))
+            elif t == "--user-agent":
+                i += 1
+                if i < len(a):
+                    PFD_HDRS.set("User-Agent", a[i])
+            elif t == "--referer":
+                i += 1
+                if i < len(a):
+                    PFD_HDRS.set("Referer", a[i])
+            elif t == "--cookie":
+                i += 1
+                if i < len(a):
+                    PFD_HDRS.set("Cookie", a[i])
+            elif t == "--timeout":
+                i += 1
+                if i < len(a):
+                    PFD_OPTS.set("timeout_ms", int(a[i]) * 1000)
+            elif t == "--retries":
+                i += 1
+                if i < len(a):
+                    PFD_OPTS.set("retries", int(a[i]))
+            elif t == "--proxy":
+                i += 1
+                if i < len(a):
+                    PFD_OPTS.set("proxy", a[i])
             elif starts_with(t, "-"):
                 print("warn: 忽略未知选项 " + t)
             else:
@@ -1822,6 +1863,17 @@ def main():
                 ck_hex = ck[ci + 1:len(ck)]
             else:
                 ck_hex = ck
+        if cfg.has("user-agent"):
+            PFD_HDRS.set("User-Agent", str(cfg["user-agent"]))
+        if cfg.has("referer"):
+            PFD_HDRS.set("Referer", str(cfg["referer"]))
+        if cfg.has("cookie"):
+            PFD_HDRS.set("Cookie", str(cfg["cookie"]))
+        if cfg.has("header"):
+            var chv = str(cfg["header"])
+            var cci = pfd_find(chv, ":")
+            if cci > 0:
+                PFD_HDRS.set(pfd_trim(chv[0:cci]), pfd_trim(chv[cci + 1:len(chv)]))
         pfd_cmd_get(url, out, dir, conns, min_split, ck_algo, ck_hex)
         exit(0)
     if sub == "serve":
