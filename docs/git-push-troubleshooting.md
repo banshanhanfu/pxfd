@@ -22,16 +22,17 @@
 
 ```sh
 LOCAL=$(git rev-parse HEAD)
-for i in $(seq 1 12); do
-  git push origin HEAD:main >/dev/null 2>&1
-  REM=$(git ls-remote origin refs/heads/main 2>/dev/null | awk '{print $1}')
+for i in $(seq 1 8); do
+  timeout 30 git push origin HEAD:main >/dev/null 2>&1
+  REM=$(timeout 25 git ls-remote origin refs/heads/main 2>/dev/null | awk '{print $1}')
   [ "$REM" = "$LOCAL" ] && { echo "LANDED"; break; }
-  sleep 6
+  sleep 4
 done
 ```
 
-4. 忽略 `Everything up-to-date` / `cannot lock ref` / `502` 等文案的表面含义——**只信 ls-remote 的 SHA**。
-5. 注意代理**偶发在报错的同时其实已推送成功**（远端已前移）；先核对再决定是否继续推，避免误操作。
+4. **给命令加 `timeout`**（`timeout 30 git push` / `timeout 25 git ls-remote`）——代理偶发会让 `ls-remote` 也挂住，没超时会把循环卡死。
+5. 忽略 `Everything up-to-date` / `cannot lock ref` / `502` 等文案的表面含义——**只信 ls-remote 的 SHA**。
+6. 注意代理**偶发在报错的同时其实已推送成功**（远端已前移）；先核对再决定是否继续推，避免误操作。
 
 ## 结论（一图流）
 - **成功判据 = 远端 `main` 的 SHA == 本地 `HEAD`**，不是 push 的退出码/提示语。
