@@ -1683,8 +1683,28 @@ def pfd_bt_torrent(b):
         "pieces": info["pieces"], "is_single": info.has("length")}
     if info.has("length"):
         out["length"] = int(info["length"])
+        var fl = []
+        fl.append({"path": [bytes_to_str(info["name"])], "length": int(info["length"])})
+        out["files"] = fl
     else:
-        out["length"] = 0
+        var total = 0
+        var fl2 = []
+        var fs = info["files"]
+        var fi = 0
+        while fi < len(fs):
+            var fe = fs[fi]
+            var comps = fe["path"]
+            var cl = []
+            var cj = 0
+            while cj < len(comps):
+                cl.append(bytes_to_str(comps[cj]))
+                cj += 1
+            var flen = int(fe["length"])
+            fl2.append({"path": cl, "length": flen})
+            total = total + flen
+            fi += 1
+        out["length"] = total
+        out["files"] = fl2
     return out
 
 def pfd_bt_peers(announce, ih, pid, length):
@@ -1895,6 +1915,79 @@ def pfd_bt_read_msg(fd):
         return {"id": -1, "payload": bytes("")}
     return {"id": bytes_get(body, 0), "payload": bytes_slice(body, 1, ln)}
 
+def pfd_zeros(n):
+    if n <= 0:
+        return bytes("")
+    var chunk = int_to_bytes(0, 1)
+    while bytes_len(chunk) < n:
+        chunk = bytes_concat(chunk, chunk)
+    return bytes_slice(chunk, 0, n)
+
+def pfd_bytes_splice(buf, off, data):
+    var ln = bytes_len(data)
+    var head = bytes_slice(buf, 0, off)
+    var tail = bytes_slice(buf, off + ln, bytes_len(buf))
+    return bytes_concat(bytes_concat(head, data), tail)
+
+def pfd_piece_download(fd, pi, thisplen, block):
+    var nblocks = (thisplen + block - 1) // block
+    var b = 0
+    while b < nblocks:
+        var begin = b * block
+        var reql = block
+        if begin + reql > thisplen:
+            reql = thisplen - begin
+        var req = bytes_concat(int_to_bytes(pi, 4), int_to_bytes(begin, 4))
+        req = bytes_concat(req, int_to_bytes(reql, 4))
+        pfd_bt_send_msg(fd, 6, req)
+        b += 1
+    var pbuf = pfd_zeros(thisplen)
+    var recvd = {}
+    while len(recvd.keys()) < nblocks:
+        var mm = pfd_bt_read_msg(fd)
+        if mm["id"] == -1:
+            print("error: peer 断开(分片 " + str(pi) + ")")
+            exit(1)
+        if mm["id"] == 7:
+            var pay = mm["payload"]
+            var midx = pfd_be32(pay, 0)
+            var mbeg = pfd_be32(pay, 4)
+            var dbytes = bytes_slice(pay, 8, bytes_len(pay))
+            if midx == pi and mbeg + bytes_len(dbytes) <= thisplen:
+                if not recvd.has(str(mbeg)):
+                    pbuf = pfd_bytes_splice(pbuf, mbeg, dbytes)
+                    recvd.set(str(mbeg), true)
+    return pbuf
+
+def pfd_dirname(path):
+    var s = str(path)
+    var i = len(s) - 1
+    while i >= 0:
+        if s[i] == "/":
+            return s[0:i]
+        i -= 1
+    return "."
+
+def pfd_mkdirs(dirpath):
+    var s = str(dirpath)
+    if s == "" or s == ".":
+        return
+    var parts = split(s, "/")
+    var cur = ""
+    var i = 0
+    if s[0] == "/":
+        cur = "/"
+    while i < len(parts):
+        var p = parts[i]
+        if p != "":
+            if cur == "" or cur == "/":
+                cur = cur + p
+            else:
+                cur = cur + "/" + p
+            if not exists(cur):
+                mkdir(cur)
+        i += 1
+
 def pfd_cmd_bt(torrent_path, out, dir):
     if torrent_path == "":
         print("error: 缺少 .torrent 路径")
@@ -1907,9 +2000,6 @@ def pfd_cmd_bt(torrent_path, out, dir):
     var hdr = "torrent name=" + str(t["name"]) + " length=" + str(t["length"])
     print(hdr + " piece_len=" + str(t["piece_length"]))
     print("info_hash=" + str(bytes_to_hex(t["info_hash"])))
-    if not t["is_single"]:
-        print("error: 暂仅支持单文件种子（MVP）")
-        exit(1)
     var hpid = sha1(str(now_ms()))
     var pid = bytes("-PF0100-" + hpid[0:12])
     var peers = []
@@ -1963,31 +2053,7 @@ def pfd_cmd_bt(torrent_path, out, dir):
         var thisplen = piece_length
         if pstart + thisplen > length:
             thisplen = length - pstart
-        var pbuf = bytes("")
-        var begin = 0
-        while begin < thisplen:
-            var reql = block
-            if begin + reql > thisplen:
-                reql = thisplen - begin
-            var req = bytes_concat(int_to_bytes(pi, 4), int_to_bytes(begin, 4))
-            req = bytes_concat(req, int_to_bytes(reql, 4))
-            pfd_bt_send_msg(fd, 6, req)
-            var got = false
-            while not got:
-                var mm = pfd_bt_read_msg(fd)
-                if mm["id"] == -1:
-                    print("error: peer 断开(分片 " + str(pi) + ")")
-                    tcp_close(fd)
-                    exit(1)
-                if mm["id"] == 7:
-                    var pay = mm["payload"]
-                    var midx = pfd_be32(pay, 0)
-                    var mbeg = pfd_be32(pay, 4)
-                    var dbytes = bytes_slice(pay, 8, bytes_len(pay))
-                    if midx == pi and mbeg == begin:
-                        pbuf = bytes_concat(pbuf, dbytes)
-                        begin = begin + bytes_len(dbytes)
-                        got = true
+        var pbuf = pfd_piece_download(fd, pi, thisplen, block)
         var ph = to_lower(sha1(pbuf))
         var exp = to_lower(bytes_to_hex(bytes_slice(pieces, pi * 20, pi * 20 + 20)))
         if ph != exp:
@@ -2000,9 +2066,36 @@ def pfd_cmd_bt(torrent_path, out, dir):
     if bytes_len(filebytes) != length:
         print("error: 大小不符 " + str(bytes_len(filebytes)) + "/" + str(length))
         exit(1)
-    write_bytes(target, filebytes)
-    var summ = "saved " + target + " (" + str(bytes_len(filebytes)) + " bytes, "
-    print(summ + str(npieces) + " pieces, sha1 ok)")
+    if t["is_single"]:
+        write_bytes(target, filebytes)
+        var summ = "saved " + target + " (" + str(bytes_len(filebytes)) + " bytes, "
+        print(summ + str(npieces) + " pieces, sha1 ok)")
+    else:
+        var base = pfd_join(dir, pfd_sanitize(str(t["name"])))
+        var files = t["files"]
+        var fo = 0
+        var fi = 0
+        while fi < len(files):
+            var fe = files[fi]
+            var comps = fe["path"]
+            var rel = ""
+            var ci = 0
+            while ci < len(comps):
+                var cc = pfd_sanitize(str(comps[ci]))
+                if rel == "":
+                    rel = cc
+                else:
+                    rel = rel + "/" + cc
+                ci += 1
+            var fpath = pfd_join(base, rel)
+            pfd_mkdirs(pfd_dirname(fpath))
+            var flen = int(fe["length"])
+            write_bytes(fpath, bytes_slice(filebytes, fo, fo + flen))
+            fo = fo + flen
+            print("  wrote " + fpath + " (" + str(flen) + " bytes)")
+            fi += 1
+        var msum = "saved " + base + " (" + str(len(files)) + " files, "
+        print(msum + str(bytes_len(filebytes)) + " bytes, sha1 ok)")
     if PFD_BT_DHT and PFD_BT_ANNOUNCE:
         pfd_dht_announce(t["info_hash"], 6881)
         print("DHT announce_peer sent to " + str(len(PFD_DHT_TOKENS)) + " nodes")

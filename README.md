@@ -29,6 +29,7 @@
 - [x] M13 BitTorrent DHT（Mainline KRPC over UDP get_peers，无 tracker 也能找 peer；PX-010 udp 无超时）
 - [x] M14 DHT 更完整（find_node 解析 / get_peers **多跳** 跟随 r.nodes / announce_peer fire-and-forget）
 - [x] M15 HLS 直播增量（`--live` 轮询、媒体序号去重、ENDLIST 结束、AES-128、`--live-secs` 上限）
+- [x] M16 BT 多文件种子（info.files，分文件落盘/自动建目录）+ 并发 request 流水线（每片多块一次性发请求提速）
 
 ## 构建与运行
 
