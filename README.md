@@ -27,6 +27,7 @@
 - [x] M11b BitTorrent peer wire 下载（握手/interested/unchoke/request/piece + 分块 sha1 校验，单文件）
 - [x] M12 请求头 / UA / Referer / Cookie + 超时·重试·代理（`get`，配置与 CLI 均可）
 - [x] M13 BitTorrent DHT（Mainline KRPC over UDP get_peers，无 tracker 也能找 peer；PX-010 udp 无超时）
+- [x] M14 DHT 更完整（find_node 解析 / get_peers **多跳** 跟随 r.nodes / announce_peer fire-and-forget）
 
 ## 构建与运行
 
