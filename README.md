@@ -42,6 +42,7 @@
 - [x] M26 BT 慢块抢占（claim 时间戳过期后空闲 peer 抢占重下，去重） + 全局限速（`--max-rate` 字节/秒，`--steal-ms`）
 - [x] M27 aria2-RPC 方法对齐 + Web UI 友好（tellStatus 完整字段/files·uris、getFiles/getUris/getPeers/getServers/get(change)(Global)Option/pauseAll/unpauseAll/purgeDownloadResult/saveSession/shutdown；CORS + 主页）
 - [x] M28 连接级读超时回收（tcp_recv_ex + SO_RCVTIMEO）：BT worker 读超时→释放在途块 claim 并退出供他 peer 接手；`--bt-timeout`(默认15000ms)
+- [x] M29 BT 做种（seeding，开关 `--seed`）：下载完成后 tcp_listen 响应 peer 握手/interested/unchoke/request/piece；tracker/DHT announce；`--seed-port`/`--seed-time`；单文件
 
 ## 构建与运行
 
