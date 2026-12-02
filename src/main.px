@@ -2254,6 +2254,36 @@ def pfd_url_decode(s):
             i += 1
     return out
 
+def pfd_b32_val(c):
+    var A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    return pfd_find(A, to_upper(str(c)))
+
+def pfd_base32_decode(ss):
+    var t = to_upper(str(ss))
+    var out = bytes("")
+    var i = 0
+    while i + 8 <= len(t):
+        var v = 0
+        var j = 0
+        var ok = true
+        while j < 8:
+            var n = pfd_b32_val(t[i + j])
+            if n < 0:
+                ok = false
+                j = 8
+            else:
+                v = v * 32 + n
+                j += 1
+        if not ok:
+            return bytes("")
+        out = bytes_concat(out, int_to_bytes((v >> 32) & 255, 1))
+        out = bytes_concat(out, int_to_bytes((v >> 24) & 255, 1))
+        out = bytes_concat(out, int_to_bytes((v >> 16) & 255, 1))
+        out = bytes_concat(out, int_to_bytes((v >> 8) & 255, 1))
+        out = bytes_concat(out, int_to_bytes(v & 255, 1))
+        i += 8
+    return out
+
 def pfd_magnet_parse(uri):
     var u = str(uri)
     var q = ""
@@ -2272,6 +2302,8 @@ def pfd_magnet_parse(uri):
                     var hi2 = v[9:len(v)]
                     if len(hi2) == 40:
                         res["info_hash"] = pfd_hex_to_bytes(hi2)
+                    elif len(hi2) == 32:
+                        res["info_hash"] = pfd_base32_decode(hi2)
             elif k == "dn":
                 res["name"] = pfd_url_decode(v)
             elif k == "tr":
@@ -2397,7 +2429,7 @@ def pfd_cmd_magnet(uri, out, dir):
     var mg = pfd_magnet_parse(uri)
     var ih = mg["info_hash"]
     if bytes_len(ih) != 20:
-        print("error: 无法解析 btih（仅支持 40 位十六进制）")
+        print("error: 无法解析 btih（支持 40 位十六进制或 32 位 base32）")
         exit(1)
     print("MAGNET info_hash=" + str(bytes_to_hex(ih)))
     var hpid = sha1(str(now_ms()))

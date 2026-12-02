@@ -35,6 +35,7 @@
 - [x] M19 PEX（BEP11，ut_pex 收发 added/dropped）+ DHT 桶刷新（find_node 随机目标填充路由表）
 - [x] M20 BT 多 peer 并行 + 跨片滑动窗口（分片按 peer 分区、每 peer 窗口 W=32 跨片流水请求、临时分片文件汇聚校验）
 - [x] M21 常驻 DHT 节点（udp_serve 提供 ping/find_node/get_peers/announce_peer；桶满淘汰旧节点；last-seen TTL 定时踢旧，spawn 维护）
+- [x] M22 Magnet 支持 base32 btih（32 字符 base32 → 20 字节 info_hash，`pfd_base32_decode`）
 
 ## 构建与运行
 
