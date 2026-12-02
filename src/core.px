@@ -263,13 +263,118 @@ def pfd_http_url_parts(url):
         host = host[0:colon]
     return {"scheme": scheme, "host": host, "port": port, "path": path}
 
+def pfd_http_readline(fd):
+    var b = ""
+    while true:
+        var c = tcp_recv(fd, 1)
+        if len(c) == 0:
+            return b
+        if c == "\n":
+            return b
+        if c != "\r":
+            b = b + c
+
+def pfd_hexsize(s):
+    var t = pfd_trim(str(s))
+    var semi = pfd_find(t, ";")
+    if semi >= 0:
+        t = t[0:semi]
+    var v = 0
+    var i = 0
+    while i < len(t):
+        var d = hex_to_int(t[i:i + 1])
+        if d == null:
+            break
+        v = v * 16 + int(d)
+        i += 1
+    return v
+
+def pfd_apply_setcookie(header):
+    var lines = split(header, "\r\n")
+    for ln in lines:
+        var ll = to_lower(ln)
+        if starts_with(ll, "set-cookie:"):
+            var rest = pfd_trim(ln[11:len(ln)])
+            var semi = pfd_find(rest, ";")
+            if semi >= 0:
+                rest = rest[0:semi]
+            var eq = pfd_find(rest, "=")
+            if eq > 0:
+                var nm = pfd_trim(rest[0:eq])
+                var vl = pfd_trim(rest[eq + 1:len(rest)])
+                PFD_COOKIE_JAR.set(nm, vl)
+
+def pfd_load_netrc(path):
+    if not exists(path):
+        return
+    var txt = read_file(path)
+    txt = replace(txt, "\n", " ")
+    txt = replace(txt, "\t", " ")
+    var toks = split(txt, " ")
+    var i = 0
+    var host = ""
+    var lgn = ""
+    var pwd = ""
+    var have = false
+    while i < len(toks):
+        var tk = toks[i]
+        if tk == "":
+            i += 1
+            continue
+        if tk == "machine":
+            if have:
+                PFD_NETRC.set(host, lgn + ":" + pwd)
+            host = ""
+            lgn = ""
+            pwd = ""
+            have = true
+            i += 1
+            if i < len(toks):
+                host = toks[i]
+        elif tk == "default":
+            if have:
+                PFD_NETRC.set(host, lgn + ":" + pwd)
+            host = ""
+            lgn = ""
+            pwd = ""
+            have = true
+        elif tk == "login":
+            i += 1
+            if i < len(toks):
+                lgn = toks[i]
+        elif tk == "password":
+            i += 1
+            if i < len(toks):
+                pwd = toks[i]
+        i += 1
+    if have:
+        PFD_NETRC.set(host, lgn + ":" + pwd)
+
+def pfd_apply_netrc(url):
+    var u = pfd_http_url_parts(url)
+    var host = str(u["host"])
+    var cred = ""
+    if PFD_NETRC.has(host):
+        cred = str(PFD_NETRC[host])
+    elif PFD_NETRC.has(""):
+        cred = str(PFD_NETRC[""])
+    if cred != "":
+        PFD_HDRS.set("Authorization", "Basic " + base64_encode(cred))
+
+def pfd_save_cookies(path):
+    var out = "# Netscape HTTP Cookie File\n"
+    for nm in PFD_COOKIE_JAR.keys():
+        var vl = str(PFD_COOKIE_JAR[nm])
+        out = out + ".localhost\tTRUE\t/\tFALSE\t0\t" + str(nm) + "\t" + vl + "\n"
+    write_file(path, out)
+
 def pfd_http_stream_range(url, start, end, path, tomillis):
     var u = pfd_http_url_parts(url)
     if str(u["scheme"]) != "http":
         return {"ok": false, "unsupported": true, "code": 0, "n": 0}
-    var use_proxy = false
     var phost = ""
     var pport = 0
+    var use_proxy = false
     if PFD_PROXY != "":
         var pu = str(PFD_PROXY)
         if starts_with(pu, "http://"):
@@ -307,17 +412,17 @@ def pfd_http_stream_range(url, start, end, path, tomillis):
             req = req + str(k) + ": " + str(PFD_HDRS[k]) + "\r\n"
     req = req + "\r\n"
     tcp_send(fd, req)
-    var hb = ""
-    var he = -1
-    while he < 0:
-        var c = tcp_recv(fd, 4096)
-        if len(c) == 0:
+    var header = ""
+    while true:
+        var ch = tcp_recv(fd, 1)
+        if len(ch) == 0:
             tcp_close(fd)
             return {"ok": false, "unsupported": false, "code": 0, "n": 0}
-        hb = hb + c
-        he = pfd_find(hb, "\r\n\r\n")
-    var header = hb[0:he]
-    var leftover = hb[he + 4:len(hb)]
+        header = header + ch
+        var hn = len(header)
+        if hn >= 4 and header[hn - 4:hn] == "\r\n\r\n":
+            break
+    pfd_apply_setcookie(header)
     var sp1 = pfd_find(header, " ")
     var code = 0
     if sp1 >= 0:
@@ -327,10 +432,45 @@ def pfd_http_stream_range(url, start, end, path, tomillis):
         if sp2 >= 0:
             cs = rr[0:sp2]
         code = int(cs)
-    var hl = to_lower(header)
-    if pfd_find(hl, "transfer-encoding:") >= 0 and pfd_find(hl, "chunked") >= 0:
+    if code < 200 or code > 299:
         tcp_close(fd)
         return {"ok": false, "unsupported": true, "code": code, "n": 0}
+    var hl = to_lower(header)
+    var is_chunked = false
+    if pfd_find(hl, "transfer-encoding:") >= 0 and pfd_find(hl, "chunked") >= 0:
+        is_chunked = true
+    var want = end - start + 1
+    var cur = start
+    var wrote = 0
+    if is_chunked:
+        while true:
+            var szline = pfd_http_readline(fd)
+            var sz = pfd_hexsize(szline)
+            if sz == 0:
+                while true:
+                    var tr = pfd_http_readline(fd)
+                    if pfd_trim(tr) == "":
+                        break
+                break
+            var rem = sz
+            while rem > 0:
+                var rl = 65536
+                if rem < rl:
+                    rl = rem
+                var cc = tcp_recv(fd, rl)
+                if len(cc) == 0:
+                    tcp_close(fd)
+                    return {"ok": false, "unsupported": false, "code": code, "n": wrote}
+                write_at(path, cur, cc)
+                var gl = bytes_len(bytes(cc))
+                cur = cur + gl
+                wrote = wrote + gl
+                rem = rem - gl
+            pfd_http_readline(fd)
+        tcp_close(fd)
+        if wrote != want:
+            return {"ok": false, "unsupported": false, "code": code, "n": wrote}
+        return {"ok": true, "unsupported": false, "code": code, "n": wrote}
     if code != 206:
         tcp_close(fd)
         return {"ok": false, "unsupported": true, "code": code, "n": 0}
@@ -340,30 +480,22 @@ def pfd_http_stream_range(url, start, end, path, tomillis):
         var ll = to_lower(ln)
         if starts_with(ll, "content-length:"):
             cl = int(pfd_trim(ln[15:len(ln)]))
-    var want = end - start + 1
     if cl < 0:
         cl = want
     if cl > want:
         cl = want
-    var cur = start
-    var wrote = 0
-    if bytes_len(bytes(leftover)) > 0:
-        write_at(path, cur, leftover)
-        var tl = bytes_len(bytes(leftover))
-        cur = cur + tl
-        wrote = wrote + tl
     while wrote < cl:
         var need = cl - wrote
-        var rl = 65536
-        if need < rl:
-            rl = need
-        var cc = tcp_recv(fd, rl)
-        if len(cc) == 0:
+        var rl2 = 65536
+        if need < rl2:
+            rl2 = need
+        var cc2 = tcp_recv(fd, rl2)
+        if len(cc2) == 0:
             break
-        write_at(path, cur, cc)
-        var gl = bytes_len(bytes(cc))
-        cur = cur + gl
-        wrote = wrote + gl
+        write_at(path, cur, cc2)
+        var g2 = bytes_len(bytes(cc2))
+        cur = cur + g2
+        wrote = wrote + g2
     tcp_close(fd)
     if wrote != want:
         return {"ok": false, "unsupported": false, "code": code, "n": wrote}
@@ -480,6 +612,7 @@ def pfd_verify(path, algo, expect):
 
 # ---- 下载主流程 ----
 def pfd_cmd_get(url, out_path, dir, conns, min_split, ck_algo, ck_hex):
+    pfd_apply_netrc(url)
     if url == "":
         print("error: 缺少 URL")
         exit(1)

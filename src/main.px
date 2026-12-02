@@ -67,6 +67,7 @@ def main():
         var min_split = pfd_parse_size(pfd_eff(cfg, "min-split-size", "1M"))
         var ck = pfd_eff(cfg, "checksum", "")
         var infile = ""
+        var savfile = ""
         var i = 2
         while i < len(a):
             var t = a[i]
@@ -92,6 +93,26 @@ def main():
                     ck = a[i]
             elif starts_with(t, "--checksum="):
                 ck = t[11:len(t)]
+            elif t == "--save-cookies":
+                i += 1
+                if i < len(a):
+                    savfile = a[i]
+            elif t == "--netrc":
+                var nh = env("HOME")
+                if nh != null:
+                    pfd_load_netrc(str(nh) + "/.netrc")
+            elif t == "--netrc-file":
+                i += 1
+                if i < len(a):
+                    pfd_load_netrc(a[i])
+            elif t == "--http-user":
+                i += 1
+                if i < len(a):
+                    PFD_HDRS.set("_HTTPUSER", a[i])
+            elif t == "--http-passwd":
+                i += 1
+                if i < len(a):
+                    PFD_HDRS.set("_HTTPPASS", a[i])
             elif t == "--load-cookies":
                 i += 1
                 if i < len(a):
@@ -159,6 +180,9 @@ def main():
             var cci = pfd_find(chv, ":")
             if cci > 0:
                 PFD_HDRS.set(pfd_trim(chv[0:cci]), pfd_trim(chv[cci + 1:len(chv)]))
+        if PFD_HDRS.has("_HTTPUSER") and PFD_HDRS.has("_HTTPPASS"):
+            var ha = str(PFD_HDRS["_HTTPUSER"]) + ":" + str(PFD_HDRS["_HTTPPASS"])
+            PFD_HDRS.set("Authorization", "Basic " + base64_encode(ha))
         if infile != "":
             var ulines = split(read_file(infile), "\n")
             for uln in ulines:
@@ -172,8 +196,12 @@ def main():
                     oneurl = pfd_trim(uu[0:oi])
                     oneout = pfd_trim(uu[oi + 5:len(uu)])
                 pfd_cmd_get(oneurl, oneout, dir, conns, min_split, ck_algo, ck_hex)
+            if savfile != "":
+                pfd_save_cookies(savfile)
             exit(0)
         pfd_cmd_get(url, out, dir, conns, min_split, ck_algo, ck_hex)
+        if savfile != "":
+            pfd_save_cookies(savfile)
         exit(0)
     if sub == "serve":
         var rl = pfd_eff(cfg, "rpc-listen", "127.0.0.1:6800")
