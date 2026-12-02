@@ -40,6 +40,7 @@
 - [x] M24 BT 块级重试 + 断点续传（片 sha 不符→重置该片块认领重下，限 6 次；稳定临时目录按 info_hash，启动校验已有分片续传）
 - [x] M25 DHT announce_peer token 严格校验（不符回 KRPC error 203 且不存）+ peer 存储上限（每 info_hash ≤200，超限淘汰最旧）
 - [x] M26 BT 慢块抢占（claim 时间戳过期后空闲 peer 抢占重下，去重） + 全局限速（`--max-rate` 字节/秒，`--steal-ms`）
+- [x] M27 aria2-RPC 方法对齐 + Web UI 友好（tellStatus 完整字段/fils·uris、getFiles/getUris/getPeers/getServers/get(change)(Global)Option/pauseAll/unpauseAll/purgeDownloadResult/saveSession/shutdown；CORS + 主页）
 
 ## 构建与运行
 

@@ -29,6 +29,12 @@ var PFD_DHTN_PEERS = {}
 var PFD_DHTN_SECRET = bytes("")
 var PFD_BT_STEAL_MS = 0
 var PFD_BT_RATE = 0
+var PFD_GLOBAL_OPTS = {}
+PFD_GLOBAL_OPTS.set("dir", ".")
+PFD_GLOBAL_OPTS.set("max-concurrent-downloads", "5")
+PFD_GLOBAL_OPTS.set("max-overall-download-limit", "0")
+PFD_GLOBAL_OPTS.set("max-overall-upload-limit", "0")
+PFD_GLOBAL_OPTS.set("continue", "true")
 
 def pfd_find(s, sub):
     var n = len(s)
@@ -468,11 +474,34 @@ def pfd_gid():
         return h
     return "0000000000000000"[0:16 - len(h)] + h
 
+def pfd_merge_opts(dst, src):
+    if type(src) != "dict":
+        return
+    for k in src.keys():
+        dst.set(str(k), str(src[k]))
+
 def pfd_job_status(job):
-    return {"gid": str(job["gid"]), "status": str(job["status"]),
-        "totalLength": str(job["totalLength"]), "completedLength": str(job["completedLength"]),
-        "downloadSpeed": str(job["downloadSpeed"]), "errorCode": str(job["errorCode"]),
-        "dir": str(job["dir"]), "files": job["files"]}
+    var total = str(job["totalLength"])
+    var done = str(job["completedLength"])
+    var path = str(job["_path"])
+    var st = str(job["status"])
+    var conns = "1"
+    if st == "active":
+        conns = str(int(job["_conns"]))
+    var urls = job["uris"]
+    var furls = []
+    var ui = 0
+    while ui < len(urls):
+        furls.append({"uri": str(urls[ui]), "status": "used"})
+        ui += 1
+    var files = [{"index": "1", "path": path, "length": total, "completedLength": done,
+        "selected": "true", "uris": furls}]
+    return {"gid": str(job["gid"]), "status": st, "totalLength": total,
+        "completedLength": done, "uploadLength": "0",
+        "downloadSpeed": str(job["downloadSpeed"]), "uploadSpeed": "0",
+        "connections": conns, "dir": str(job["dir"]), "files": files,
+        "errorCode": str(job["errorCode"]), "errorMessage": "", "numPieces": "1",
+        "pieceLength": total, "bitfield": "", "followedBy": [], "following": "", "belongsTo": ""}
 
 def pfd_job_worker(url, path, size, chunk, n, cursor, job):
     while true:
@@ -574,7 +603,7 @@ def pfd_add_uri(uris, opts):
     var job = {"gid": gid, "status": "active", "totalLength": 0, "completedLength": 0,
         "downloadSpeed": 0, "errorCode": 0, "dir": dir, "_path": path, "_conns": conns,
         "_min_split": 1048576, "_paused": false, "_cancel": false, "uris": uris,
-        "files": [{"path": path, "uris": uris}]}
+        "files": [{"path": path, "uris": uris}], "_opts": opts}
     PFD_JOBS.set(gid, job)
     spawn pfd_job_wrap(job)
     pfd_notify("aria2.onDownloadStart", gid)
@@ -613,9 +642,14 @@ def pfd_global_stat():
 
 def pfd_allowed_methods():
     return ["aria2.addUri", "aria2.remove", "aria2.forceRemove", "aria2.pause",
-        "aria2.unpause", "aria2.tellStatus", "aria2.tellActive", "aria2.tellWaiting",
-        "aria2.tellStopped", "aria2.getGlobalStat", "aria2.getVersion",
-        "aria2.getSessionInfo", "system.multicall", "system.listMethods",
+        "aria2.pauseAll", "aria2.forcePause", "aria2.forcePauseAll", "aria2.unpause",
+        "aria2.unpauseAll", "aria2.tellStatus", "aria2.tellActive", "aria2.tellWaiting",
+        "aria2.tellStopped", "aria2.getFiles", "aria2.getUris", "aria2.getPeers",
+        "aria2.getServers", "aria2.getOption", "aria2.changeOption",
+        "aria2.getGlobalOption", "aria2.changeGlobalOption", "aria2.getGlobalStat",
+        "aria2.getVersion", "aria2.getSessionInfo", "aria2.purgeDownloadResult",
+        "aria2.removeDownloadResult", "aria2.saveSession", "aria2.shutdown",
+        "aria2.forceShutdown", "system.multicall", "system.listMethods",
         "system.listNotifications"]
 
 def pfd_rpc_err(id, code, msg):
@@ -655,7 +689,8 @@ def pfd_rpc_one(obj):
         m = m[7:len(m)]
     if m == "getVersion":
         var am = pfd_allowed_methods()
-        var vinfo = {"version": "0.1.0", "enabledFeatures": [], "allowedMethods": am}
+        var feat = ["BitTorrent", "Metalink", "HTTPS"]
+        var vinfo = {"version": "0.1.0", "enabledFeatures": feat, "allowedMethods": am}
         return pfd_rpc_ok(id, vinfo)
     if m == "getGlobalStat":
         return pfd_rpc_ok(id, pfd_global_stat())
@@ -716,6 +751,80 @@ def pfd_rpc_one(obj):
         pfd_notify("aria2.onDownloadStart", str(args[0]))
         return pfd_rpc_ok(id, str(args[0]))
     if m == "removeDownloadResult":
+        if len(args) >= 1 and PFD_JOBS.has(str(args[0])):
+            var s3 = str(PFD_JOBS[str(args[0])]["status"])
+            if s3 == "complete" or s3 == "error" or s3 == "removed":
+                PFD_JOBS.remove(str(args[0]))
+        return pfd_rpc_ok(id, "OK")
+    if m == "getFiles":
+        if len(args) < 1 or not PFD_JOBS.has(str(args[0])):
+            return pfd_rpc_err(id, 1, "getFiles needs valid gid")
+        return pfd_rpc_ok(id, pfd_job_status(PFD_JOBS[str(args[0])])["files"])
+    if m == "getUris":
+        if len(args) < 1 or not PFD_JOBS.has(str(args[0])):
+            return pfd_rpc_err(id, 1, "getUris needs valid gid")
+        var st1 = pfd_job_status(PFD_JOBS[str(args[0])])
+        return pfd_rpc_ok(id, st1["files"][0]["uris"])
+    if m == "getPeers" or m == "getServers":
+        return pfd_rpc_ok(id, [])
+    if m == "getOption":
+        if len(args) < 1 or not PFD_JOBS.has(str(args[0])):
+            return pfd_rpc_err(id, 1, "getOption needs valid gid")
+        var oj = PFD_JOBS[str(args[0])]
+        var oo = {}
+        pfd_merge_opts(oo, PFD_GLOBAL_OPTS)
+        if type(oj["_opts"]) == "dict":
+            pfd_merge_opts(oo, oj["_opts"])
+        return pfd_rpc_ok(id, oo)
+    if m == "changeOption":
+        if len(args) < 2 or not PFD_JOBS.has(str(args[0])):
+            return pfd_rpc_err(id, 1, "changeOption needs gid+opts")
+        var oj2 = PFD_JOBS[str(args[0])]
+        if type(args[1]) == "dict":
+            pfd_merge_opts(oj2["_opts"], args[1])
+            if args[1].has("max-connection-per-server"):
+                oj2["_conns"] = int(args[1]["max-connection-per-server"])
+        return pfd_rpc_ok(id, "OK")
+    if m == "getGlobalOption":
+        return pfd_rpc_ok(id, PFD_GLOBAL_OPTS)
+    if m == "changeGlobalOption":
+        if len(args) >= 1 and type(args[0]) == "dict":
+            pfd_merge_opts(PFD_GLOBAL_OPTS, args[0])
+        return pfd_rpc_ok(id, "OK")
+    if m == "pauseAll":
+        for gg in PFD_JOBS.keys():
+            var jj = PFD_JOBS[gg]
+            if str(jj["status"]) == "active":
+                jj["_paused"] = true
+                jj["status"] = "paused"
+        return pfd_rpc_ok(id, "OK")
+    if m == "unpauseAll":
+        for gg in PFD_JOBS.keys():
+            var jj2 = PFD_JOBS[gg]
+            if str(jj2["status"]) == "paused":
+                jj2["_paused"] = false
+                jj2["status"] = "active"
+        return pfd_rpc_ok(id, "OK")
+    if m == "forcePause" or m == "forcePauseAll":
+        if m == "forcePause" and len(args) >= 1 and PFD_JOBS.has(str(args[0])):
+            var jf = PFD_JOBS[str(args[0])]
+            jf["_cancel"] = true
+            jf["status"] = "removed"
+        return pfd_rpc_ok(id, "OK")
+    if m == "purgeDownloadResult":
+        var dels = []
+        for gg in PFD_JOBS.keys():
+            var s2 = str(PFD_JOBS[gg]["status"])
+            if s2 == "complete" or s2 == "error" or s2 == "removed":
+                dels.append(gg)
+        var ddi = 0
+        while ddi < len(dels):
+            PFD_JOBS.remove(dels[ddi])
+            ddi += 1
+        return pfd_rpc_ok(id, "OK")
+    if m == "saveSession":
+        return pfd_rpc_ok(id, "OK")
+    if m == "shutdown" or m == "forceShutdown":
         return pfd_rpc_ok(id, "OK")
     return pfd_rpc_err(id, -32601, "method not found: " + method)
 
@@ -766,9 +875,20 @@ def pfd_rpc_handler(req):
             mth = str(req["method"])
         if req.has("path"):
             path = str(req["path"])
+    if mth == "OPTIONS":
+        var oh = {}
+        oh.set("Access-Control-Allow-Origin", "*")
+        oh.set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+        oh.set("Access-Control-Allow-Headers", "Content-Type")
+        return {"status": 204, "headers": oh}
     if mth == "GET":
-        var help = "pxfd JSON-RPC: POST /jsonrpc"
-        return {"status": 200, "headers": {"Content-Type": "text/plain"}, "body": help}
+        var help = "<html><body><h1>pxfd</h1>"
+        help = help + "<p>JSON-RPC endpoint: POST /jsonrpc</p>"
+        help = help + "<p>Use AriaNg / Motrix pointing to this host.</p></body></html>"
+        var gh = {}
+        gh.set("Content-Type", "text/html; charset=utf-8")
+        gh.set("Access-Control-Allow-Origin", "*")
+        return {"status": 200, "headers": gh, "body": help}
     if mth != "POST":
         return {"status": 405, "body": "method not allowed"}
     if path != "/jsonrpc":
@@ -793,7 +913,10 @@ def pfd_rpc_handler(req):
         else:
             resp = pfd_rpc_one(obj)
     var jbody = json_stringify(resp)
-    return {"status": 200, "headers": {"Content-Type": "application/json"}, "body": jbody}
+    var jh = {}
+    jh.set("Content-Type", "application/json")
+    jh.set("Access-Control-Allow-Origin", "*")
+    return {"status": 200, "headers": jh, "body": jbody}
 
 def pfd_ws_onconn(conn):
     if conn < 0:
