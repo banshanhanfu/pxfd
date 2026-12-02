@@ -405,7 +405,7 @@ def pfd_cmd_magnet(uri, out, dir):
     var pid = bytes("-PF0100-" + hpid[0:12])
     var peers = pfd_dht_lookup(ih)
     if len(peers) == 0 and len(mg["trackers"]) > 0:
-        peers = pfd_bt_peers(str(mg["trackers"][0]), ih, pid, 0)
+        peers = pfd_bt_get_peers_any(mg["trackers"], ih, pid, 0)
     print("peers=" + str(len(peers)))
     if len(peers) == 0:
         print("error: 无可用 peer")

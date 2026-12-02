@@ -247,9 +247,36 @@ def pfd_http_stream_range(url, start, end, path, tomillis):
     var u = pfd_http_url_parts(url)
     if str(u["scheme"]) != "http":
         return {"ok": false, "unsupported": true, "code": 0, "n": 0}
-    var fd = tcp_connect(str(u["host"]), int(u["port"]))
+    var use_proxy = false
+    var phost = ""
+    var pport = 0
+    if PFD_PROXY != "":
+        var pu = str(PFD_PROXY)
+        if starts_with(pu, "http://"):
+            pu = pu[7:len(pu)]
+        var pc = pfd_find(pu, ":")
+        if pc > 0:
+            phost = pu[0:pc]
+            pport = int(pu[pc + 1:len(pu)])
+        else:
+            phost = pu
+            pport = 8080
+        if phost != "":
+            use_proxy = true
+    var chost = str(u["host"])
+    var cport = int(u["port"])
+    if use_proxy:
+        chost = phost
+        cport = pport
+    var fd = tcp_connect(chost, cport)
     pfd_tcp_set_timeout(fd, tomillis)
-    var req = "GET " + str(u["path"]) + " HTTP/1.1\r\n"
+    var target = str(u["path"])
+    if use_proxy:
+        target = "http://" + str(u["host"])
+        if int(u["port"]) != 80:
+            target = target + ":" + str(u["port"])
+        target = target + str(u["path"])
+    var req = "GET " + target + " HTTP/1.1\r\n"
     req = req + "Host: " + str(u["host"]) + "\r\n"
     req = req + "Range: bytes=" + str(start) + "-" + str(end) + "\r\n"
     req = req + "Connection: close\r\n"

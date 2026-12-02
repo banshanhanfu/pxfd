@@ -121,7 +121,7 @@ def main():
             elif t == "--proxy":
                 i += 1
                 if i < len(a):
-                    PFD_OPTS.set("proxy", a[i])
+                    PFD_PROXY = a[i]
             elif starts_with(t, "-"):
                 print("warn: 忽略未知选项 " + t)
             else:

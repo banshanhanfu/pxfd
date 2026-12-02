@@ -113,7 +113,27 @@ def pfd_bt_torrent(b):
     var ann = ""
     if d.has("announce"):
         ann = bytes_to_str(d["announce"])
-    return pfd_bt_from_info(info, ih, ann)
+    var t = pfd_bt_from_info(info, ih, ann)
+    var raw = []
+    if d.has("announce-list"):
+        var al = d["announce-list"]
+        if type(al) == "list":
+            for tier in al:
+                if type(tier) == "list":
+                    for uu in tier:
+                        raw.append(bytes_to_str(uu))
+                elif type(tier) == "bytes":
+                    raw.append(bytes_to_str(tier))
+    var tl = []
+    if ann != "":
+        tl.append(ann)
+    for u2 in raw:
+        if str(u2) != ann:
+            tl.append(str(u2))
+    if len(tl) == 0 and ann != "":
+        tl.append(ann)
+    t["trackers"] = tl
+    return t
 
 def pfd_bt_peers(announce, ih, pid, length):
     var sep = "?"
@@ -147,3 +167,72 @@ def pfd_bt_peers(announce, ih, pid, length):
                 peers.append({"ip": bytes_to_str(pd["ip"]), "port": int(pd["port"])})
     return peers
 
+def pfd_udp_tracker(url, ih, pid, leftp):
+    var u = str(url)
+    var rest = u
+    if starts_with(u, "udp://"):
+        rest = u[6:len(u)]
+    var slash = pfd_find(rest, "/")
+    var host = rest
+    if slash >= 0:
+        host = rest[0:slash]
+    var port = 80
+    var c = pfd_find(host, ":")
+    if c > 0:
+        port = int(host[c + 1:len(host)])
+        host = host[0:c]
+    var sock = udp_open()
+    var trans = int_to_bytes(random_int(60000), 4)
+    var cq = bytes_concat(int_to_bytes(4497486125440, 8), int_to_bytes(0, 4))
+    cq = bytes_concat(cq, trans)
+    udp_send(sock, host, port, cq)
+    var r1 = udp_recv(sock, 1500)
+    if r1 == null:
+        udp_close(sock)
+        return []
+    var d1 = bytes(r1["data"])
+    if bytes_len(d1) < 16:
+        udp_close(sock)
+        return []
+    var connid = bytes_slice(d1, 8, 16)
+    var aq = bytes_concat(connid, int_to_bytes(1, 4))
+    aq = bytes_concat(aq, trans)
+    aq = bytes_concat(aq, ih)
+    aq = bytes_concat(aq, pid)
+    aq = bytes_concat(aq, int_to_bytes(0, 8))
+    aq = bytes_concat(aq, int_to_bytes(int(leftp), 8))
+    aq = bytes_concat(aq, int_to_bytes(0, 8))
+    aq = bytes_concat(aq, int_to_bytes(0, 4))
+    aq = bytes_concat(aq, int_to_bytes(0, 4))
+    aq = bytes_concat(aq, int_to_bytes(random_int(60000), 4))
+    aq = bytes_concat(aq, int_to_bytes(200, 4))
+    aq = bytes_concat(aq, int_to_bytes(6881, 2))
+    udp_send(sock, host, port, aq)
+    var r2 = udp_recv(sock, 1500)
+    udp_close(sock)
+    if r2 == null:
+        return []
+    var d2 = bytes(r2["data"])
+    var peers = []
+    var off = 20
+    while off + 6 <= bytes_len(d2):
+        var a1 = str(bytes_get(d2, off)) + "." + str(bytes_get(d2, off + 1))
+        var a2 = "." + str(bytes_get(d2, off + 2)) + "." + str(bytes_get(d2, off + 3))
+        var po = bytes_get(d2, off + 4) * 256 + bytes_get(d2, off + 5)
+        peers.append({"ip": a1 + a2, "port": po})
+        off += 6
+    return peers
+
+def pfd_bt_get_peers_any(trackers, ih, pid, leftp):
+    var i = 0
+    while i < len(trackers):
+        var u = str(trackers[i])
+        var ps = []
+        if starts_with(u, "udp://"):
+            ps = pfd_udp_tracker(u, ih, pid, leftp)
+        else:
+            ps = pfd_bt_peers(u, ih, pid, leftp)
+        if len(ps) > 0:
+            return ps
+        i += 1
+    return []

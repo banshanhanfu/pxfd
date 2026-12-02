@@ -214,8 +214,7 @@ def pfd_job_bt_run(job, t):
     var hpid = sha1(str(now_ms()))
     var pid = bytes("-PF0100-" + hpid[0:12])
     var peers = []
-    if str(t["announce"]) != "":
-        peers = pfd_bt_peers(str(t["announce"]), ih, pid, length)
+    peers = pfd_bt_get_peers_any(t["trackers"], ih, pid, length)
     if len(peers) == 0:
         job["status"] = "error"
         job["errorCode"] = 3

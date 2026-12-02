@@ -137,8 +137,8 @@ def pfd_cmd_bt(torrent_path, out, dir):
     var hpid = sha1(str(now_ms()))
     var pid = bytes("-PF0100-" + hpid[0:12])
     var peers = []
-    if str(t["announce"]) != "" and not PFD_BT_DHT:
-        peers = pfd_bt_peers(str(t["announce"]), t["info_hash"], pid, int(t["length"]))
+    if not PFD_BT_DHT and len(t["trackers"]) > 0:
+        peers = pfd_bt_get_peers_any(t["trackers"], t["info_hash"], pid, int(t["length"]))
     if len(peers) == 0 or PFD_BT_DHT:
         print("DHT get_peers (multi-hop) ...")
         var dp = pfd_dht_lookup(t["info_hash"])
