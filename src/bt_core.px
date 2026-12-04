@@ -156,7 +156,13 @@ def pfd_bt_peers(announce, ih, pid, length):
     if int(resp["status"]) != 200:
         print("error: tracker HTTP " + str(resp["status"]))
         return []
-    var pr = pfd_bt_dec(bytes(resp["body"]), 0)[0]
+    # W57：坏 bencode（被劫持/返回 HTML）会让 pfd_bt_dec 抛运行时错误 ⇒ 整进程死
+    var pr = null
+    try:
+        pr = pfd_bt_dec(bytes(resp["body"]), 0)[0]
+    catch e2:
+        print("error: tracker 响应无法解析（bencode）")
+        return []
     var peers = []
     if type(pr) == "dict" and pr.has("peers"):
         var pb = pr["peers"]
@@ -194,7 +200,20 @@ def pfd_udp_tracker(url, ih, pid, leftp):
     var trans = int_to_bytes(random_int(60000), 4)
     var cq = bytes_concat(int_to_bytes(4497486125440, 8), int_to_bytes(0, 4))
     cq = bytes_concat(cq, trans)
-    udp_send(sock, host, port, cq)
+    # W57（pxfd 缺陷）：udp_recv 是裸 recvfrom（阻塞、无超时，PuXian 亦无 udp_opt），
+    #   之前这里直接 udp_recv ⇒ UDP tracker 不响应时永久阻塞（W56 只修了 dht.px 的 pfd_krpc，
+    #   漏了本处）。必须先 fd_wait 到可读，未就绪就放弃该 tracker。
+    var __s1 = true
+    try:
+        udp_send(sock, host, port, cq)
+    catch e1:
+        __s1 = false
+    if not __s1:
+        udp_close(sock)
+        return []
+    if len(fd_wait(sock, 2500)) == 0:
+        udp_close(sock)
+        return []
     var r1 = udp_recv(sock, 1500)
     if r1 == null:
         udp_close(sock)
@@ -217,6 +236,10 @@ def pfd_udp_tracker(url, ih, pid, leftp):
     aq = bytes_concat(aq, int_to_bytes(200, 4))
     aq = bytes_concat(aq, int_to_bytes(6881, 2))
     udp_send(sock, host, port, aq)
+    # W57：同上，第二次收包也必须先 fd_wait（否则 announce 包丢失时永久阻塞）
+    if len(fd_wait(sock, 2500)) == 0:
+        udp_close(sock)
+        return []
     var r2 = udp_recv(sock, 1500)
     udp_close(sock)
     if r2 == null:
@@ -245,3 +268,70 @@ def pfd_bt_get_peers_any(trackers, ih, pid, leftp):
             return ps
         i += 1
     return []
+
+# ============================================================
+# W57：magnet 端到端可用性
+#   原实现三个硬伤（W56 之后仍然下不动）：
+#     a) 只有 DHT 一个 peer 来源：DHT 一旦返回非空就**根本不查 tracker**
+#        （`if len(peers)==0 and trackers>0`），而磁力本身常常不带 tr。
+#     b) 没有去重：DHT / PEX / 多 tracker 会给出大量重复 ip:port，
+#        串行扫描时同一个 peer 被反复握手，白白吃掉超时预算。
+#     c) 元数据抓取完全串行：每个 peer 4s 连接 + 6s 读超时 ⇒ 89 个 peer 要 90s，
+#        抓得到的时间窗早过了。这里改成「K 个协程分片 + 共享 state 抢占」。
+# ============================================================
+
+# 内置公共 tracker（磁力不带 tr、或 DHT 被投毒时兜底）。
+# 只放长期稳定的；坏掉的不影响流程（每个都有 2.5s 预算，失败即跳过）。
+def pfd_bt_default_trackers():
+    return [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "udp://explodie.org:6969/announce",
+        "http://tracker.openbittorrent.com:80/announce"
+    ]
+
+# 按 ip:port 去重，顺带丢掉非法端口
+def pfd_peers_dedupe(peers):
+    var seen = {}
+    var out = []
+    var i = 0
+    while i < len(peers):
+        var p = peers[i]
+        var ip = str(p["ip"])
+        var port = int(p["port"])
+        if port > 0 and port < 65536 and ip != "":
+            var key = ip + ":" + str(port)
+            if not seen.has(key):
+                seen.set(key, true)
+                out.append({"ip": ip, "port": port})
+        i += 1
+    return out
+
+# 依次问前 maxn 个 tracker，合并所有成功返回的 peer（原 pfd_bt_get_peers_any 命中首个就返回）
+def pfd_bt_get_peers_all(trackers, ih, pid, leftp, maxn):
+    var out = []
+    var ok = 0
+    var i = 0
+    while i < len(trackers) and ok < maxn:
+        var u = str(trackers[i])
+        var ps = []
+        try:
+            if starts_with(u, "udp://"):
+                ps = pfd_udp_tracker(u, ih, pid, leftp)
+            else:
+                ps = pfd_bt_peers(u, ih, pid, leftp)
+        catch e3:
+            ps = []
+        if len(ps) > 0:
+            ok += 1
+            var j = 0
+            while j < len(ps):
+                out.append(ps[j])
+                j += 1
+            print("  tracker ok: " + u + " → " + str(len(ps)) + " peers")
+        i += 1
+    return out

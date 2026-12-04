@@ -24,6 +24,8 @@ var PFD_DHT_RT = []
 var PFD_BT_DHT_VERBOSE = false
 var PFD_PEER_PEX_ID = -1
 var PFD_BT_PEX_PEERS = []
+# W57：元数据是从哪个 peer 拿到的（"ip:port"），下载阶段把它提到首位
+var PFD_BT_META_FROM = ""
 var PFD_DHTN_RT = []
 var PFD_DHTN_PEERS = {}
 var PFD_DHTN_SECRET = bytes("")

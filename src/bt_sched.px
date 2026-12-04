@@ -239,17 +239,39 @@ def pfd_bt_block_worker(peer, ctx, wid):
     var length = int(t["length"])
     var pieces = t["pieces"]
     var widkey = "w" + str(wid)
-    var fd = tcp_connect(str(peer["ip"]), int(peer["port"]))
+    # W57：本函数跑在 spawn 出来的协程里，而协程内 try/catch **接不住**运行时错误
+    #   （实测：主协程能接，协程里会直接被隔离杀掉，多协程并发触发还会段错误）。
+    #   所以连接 / 握手 / 发送全部改用 _ex 版本（返回 dict、不抛），失败就干净退出本 worker，
+    #   绝不让 "net: 发送失败" 把整个下载协程干掉。
+    var fd = -1
+    var __co = {}
+    __co.set("timeout_ms", 8000)
+    var __cd = tcp_connect_ex(str(peer["ip"]), int(peer["port"]), __co)
+    if type(__cd) == "dict" and __cd.has("ok") and __cd["ok"]:
+        fd = int(__cd["fd"])
+    if fd < 0:
+        state.set("w" + str(wid), "done")
+        return
     pfd_tcp_set_timeout(fd, PFD_BT_TIMEOUT)
     var pid = bytes("-PF0100-" + sha1(str(now_ms()) + str(random_int(1000000)) + str(wid))[0:12])
-    if not pfd_bt_handshake(fd, t["info_hash"], pid):
+    if not pfd_bt_handshake_ex(fd, t["info_hash"], pid):
         state.set("w" + str(wid), "done")
         tcp_close(fd)
         return
-    pfd_bt_ext_greet(fd)
-    pfd_bt_send_msg(fd, 2, bytes(""))
+    pfd_bt_ext_greet_ex(fd)
+    # W57：握手后必须发自己的 bitfield（全 0，表示「我一片都没有」）。
+    #   实测：不发 bitfield 时，一部分客户端（libtorrent 系）**永远不 unchoke** ——
+    #   两个 peer 连上后 60s 一个字节都没给，Socket 收包队列始终为 0。
+    var __nbf = (int(ctx["np"]) + 7) // 8
+    pfd_bt_send_msg_ex(fd, 5, pfd_zeros(__nbf))
+    pfd_bt_send_msg_ex(fd, 2, bytes(""))
     var unchoked = false
-    while true:
+    # W57：不能再依赖 tcp_opt(read_timeout_ms) 来终止等待 —— 实测该超时对 tcp_recv_ex 不生效，
+    #   会一直阻塞（进程卡 4 分钟无输出）。改成 fd_wait 轮询 + 自己算截止时间。
+    var __u0 = now_ms()
+    while now_ms() - __u0 < 20000:
+        if len(fd_wait(fd, 400)) == 0:
+            continue
         var m0 = pfd_bt_read_msg_ex(fd)
         if m0["id"] == -1:
             break
@@ -257,6 +279,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
             unchoked = true
             break
     if not unchoked:
+        print("  [w" + str(wid) + "] 20s 未被 unchoke，换 peer")
         state.set("w" + str(wid), "done")
         tcp_close(fd)
         return
@@ -293,7 +316,10 @@ def pfd_bt_block_worker(peer, ctx, wid):
             if found < 0:
                 break
             var bl = blocks[found]
-            pfd_bt_send_req(fd, int(bl[0]), int(bl[1]), int(bl[2]))
+            if not pfd_bt_send_req_ex(fd, int(bl[0]), int(bl[1]), int(bl[2])):
+                state.set("w" + str(wid), "done")
+                tcp_close(fd)
+                return
             outstanding += 1
             inflight.append(str(int(bl[0])) + ":" + str(int(bl[1])))
         if outstanding == 0:
@@ -476,41 +502,56 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     ctx.set("rate", PFD_BT_RATE)
     ctx.set("steal", steer)
     ctx.set("np", npieces)
-    var K = len(peers)
-    if K > 4:
-        K = 4
-    var w = 0
-    while w < K:
-        spawn pfd_bt_block_worker(peers[w], ctx, w)
-        w += 1
-    while true:
-        var okc = 0
-        var errf = false
-        var i2 = 0
-        while i2 < npieces:
-            var key = "p" + str(i2)
-            if state.has(key):
-                var v = str(state[key])
-                if v == "ok":
-                    okc += 1
-                elif v == "err":
-                    errf = true
-            i2 += 1
-        var wdone = 0
-        var ww = 0
-        while ww < K:
-            if state.has("w" + str(ww)):
-                wdone += 1
-            ww += 1
-        if errf:
-            print("error: BT 块调度下载失败（sha 重试超限）")
-            exit(1)
-        if okc >= npieces:
-            break
-        if wdone >= K:
-            print("error: 所有 peer 结束但仍有分片未完成")
-            exit(1)
-        sleep(150)
+    # W57：原来只取前 4 个 peer 当 worker，一旦这 4 个都不是做种者（BT 里绝大多数 peer
+    #   只下载不分享），整个下载就永远动不了 —— 实测 4 分钟零字节。
+    #   改成「分批轮换」：每批 4 个，一批里都没人给数据就换下一批，最多 6 批。
+    var K = 4
+    var cur = 0
+    var batch = 0
+    var maxbatch = 6
+    var done_all = false
+    while batch < maxbatch and cur < len(peers) and not done_all:
+        batch += 1
+        var w = 0
+        while w < K and cur < len(peers):
+            if state.has("w" + str(w)):
+                state.remove("w" + str(w))
+            spawn pfd_bt_block_worker(peers[cur], ctx, w)
+            cur += 1
+            w += 1
+        var want = w
+        print("  [dl] 第 " + str(batch) + " 批：派 " + str(want) + " 个 peer（累计 " + str(cur) + "/" + str(len(peers)) + "）")
+        while true:
+            var okc = 0
+            var errf = false
+            var i2 = 0
+            while i2 < npieces:
+                var key = "p" + str(i2)
+                if state.has(key):
+                    var v = str(state[key])
+                    if v == "ok":
+                        okc += 1
+                    elif v == "err":
+                        errf = true
+                i2 += 1
+            var wdone = 0
+            var ww = 0
+            while ww < want:
+                if state.has("w" + str(ww)):
+                    wdone += 1
+                ww += 1
+            if errf:
+                print("error: BT 块调度下载失败（sha 重试超限）")
+                exit(1)
+            if okc >= npieces:
+                done_all = true
+                break
+            if wdone >= want:
+                break
+            sleep(150)
+    if not done_all:
+        print("error: 已试 " + str(cur) + " 个 peer，仍未能完成下载")
+        exit(1)
     var filebytes = bytes("")
     var pi = 0
     while pi < npieces:

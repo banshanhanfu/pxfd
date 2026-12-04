@@ -42,6 +42,117 @@ def pfd_bt_send_msg(fd, id, payload):
     var msg = bytes_concat(int_to_bytes(bytes_len(body), 4), body)
     tcp_send(fd, msg)
 
+# ============================================================
+# W57：协程安全版网络原语（真机 probe 实测得出）
+#   主协程里 try/catch **能**接住 "net: 发送失败"；
+#   spawn 出来的协程里 **接不住** —— 运行时错误直接杀掉该协程（多协程并发触发甚至段错误）。
+#   而下载 worker 全部跑在协程里，所以它们只能使用「不抛错」的 API：
+#   tcp_connect_ex / tcp_recv_ex / tcp_send_ex（返回 dict，不抛）。
+#   下面这一组就是给协程路径用的等价实现。
+# ============================================================
+def pfd_send_all_ex(fd, data):
+    var total = bytes_len(data)
+    var off = 0
+    while off < total:
+        var chunk = data
+        if off > 0:
+            chunk = bytes_slice(data, off, total)
+        var r = tcp_send_ex(fd, chunk)
+        if type(r) != "dict":
+            return false
+        if not r.has("ok"):
+            return false
+        if not r["ok"]:
+            return false
+        var n = 0
+        if r.has("n"):
+            n = int(r["n"])
+        if n <= 0:
+            return false
+        off += n
+    return true
+
+def pfd_readn_safe(fd, n):
+    var buf = bytes("")
+    while bytes_len(buf) < n:
+        var r = tcp_recv_ex(fd, n - bytes_len(buf))
+        if type(r) != "dict":
+            return {"data": buf, "status": "err"}
+        if not r.has("ok"):
+            return {"data": buf, "status": "err"}
+        if not r["ok"]:
+            return {"data": buf, "status": "err"}
+        var is_to = false
+        if r.has("timeout"):
+            is_to = r["timeout"]
+        if is_to:
+            return {"data": buf, "status": "timeout"}
+        var nn = 0
+        if r.has("n"):
+            nn = int(r["n"])
+        if nn == 0:
+            return {"data": buf, "status": "eof"}
+        buf = bytes_concat(buf, bytes(r["data"]))
+    return {"data": buf, "status": "ok"}
+
+def pfd_bt_handshake_ex(fd, ih, pid):
+    var p = int_to_bytes(19, 1)
+    p = bytes_concat(p, bytes("BitTorrent protocol"))
+    var resv = int_to_bytes(0, 5)
+    resv = bytes_concat(resv, int_to_bytes(16, 1))
+    resv = bytes_concat(resv, int_to_bytes(0, 2))
+    p = bytes_concat(p, resv)
+    p = bytes_concat(p, ih)
+    p = bytes_concat(p, pid)
+    if not pfd_send_all_ex(fd, p):
+        return false
+    var rr = pfd_readn_safe(fd, 68)
+    if str(rr["status"]) != "ok":
+        return false
+    var resp = bytes(rr["data"])
+    if bytes_get(resp, 0) != 19:
+        return false
+    var r_ih = bytes_slice(resp, 28, 48)
+    if bytes_to_hex(r_ih) != bytes_to_hex(ih):
+        return false
+    return true
+
+def pfd_bt_send_msg_ex(fd, id, payload):
+    var body = bytes_concat(int_to_bytes(id, 1), payload)
+    var msg = bytes_concat(int_to_bytes(bytes_len(body), 4), body)
+    return pfd_send_all_ex(fd, msg)
+
+def pfd_bt_send_req_ex(fd, idx, begin, length):
+    var req = bytes_concat(int_to_bytes(idx, 4), int_to_bytes(begin, 4))
+    req = bytes_concat(req, int_to_bytes(length, 4))
+    return pfd_bt_send_msg_ex(fd, 6, req)
+
+def pfd_bt_ext_greet_ex(fd):
+    var mm = {}
+    mm.set("ut_metadata", 1)
+    mm.set("ut_pex", 2)
+    var m = {}
+    m.set("m", mm)
+    var hp = bytes_concat(int_to_bytes(0, 1), pfd_bt_enc(m))
+    return pfd_bt_send_msg_ex(fd, 20, hp)
+
+def pfd_bt_interested_ex(fd):
+    return pfd_bt_send_msg_ex(fd, 2, bytes(""))
+
+def pfd_bt_read_msg_safe(fd):
+    var lr = pfd_readn_safe(fd, 4)
+    if str(lr["status"]) != "ok":
+        return {"id": -1, "payload": bytes(""), "status": str(lr["status"])}
+    var lb = bytes(lr["data"])
+    var ln = pfd_be32(lb, 0)
+    if ln == 0:
+        return {"id": -2, "payload": bytes(""), "status": "ok"}
+    var br = pfd_readn_safe(fd, ln)
+    if str(br["status"]) != "ok":
+        return {"id": -1, "payload": bytes(""), "status": str(br["status"])}
+    var body = bytes(br["data"])
+    return {"id": bytes_get(body, 0), "payload": bytes_slice(body, 1, ln), "status": "ok"}
+
 def pfd_bt_read_msg(fd):
     var lb = pfd_tcp_readn(fd, 4)
     if bytes_len(lb) < 4:
@@ -404,6 +515,130 @@ def pfd_bt_get_metadata(fd, ih, peer_meta):
         return {}
     return pfd_bt_dec(buf, 0)[0]
 
+# ============================================================
+# W57 关键约束（真机 probe 实测，Linux 与 Windows 都一样）：
+#   · 主协程里 try/catch **能**接住 "net: 发送失败"。
+#   · spawn 出来的协程里 try/catch **接不住**运行时错误 —— 它直接跳到协程隔离机制。
+#   · 更糟：**多个协程同时**触发运行时错误会让进程段错误（8 协程实测 RC=139）。
+#   ⇒ 所以并发只做「不会抛错的活」：tcp_connect_ex + tcp_close。
+#     所有可能抛错的 send/recv 一律回到主协程串行执行，由主协程的 try/catch 兜住。
+#   这一条已作为 PuXian 缺陷转东月（spawn 错误隔离不可用于恢复，多协程并发触发会段错误）。
+def pfd_probe_worker(peers, idxs, state, wid):
+    var k = 0
+    while k < len(idxs):
+        var p = peers[int(idxs[k])]
+        var key = str(p["ip"]) + ":" + str(p["port"])
+        var ok = false
+        try:
+            var c = {}
+            c.set("timeout_ms", 1500)
+            var r = tcp_connect_ex(str(p["ip"]), int(p["port"]), c)
+            if type(r) == "dict" and r.has("ok") and r["ok"]:
+                ok = true
+                tcp_close(int(r["fd"]))
+        catch e:
+            ok = false
+        if ok:
+            state.set(key, true)
+        var dn = 0
+        if state.has("done_n"):
+            dn = int(state["done_n"])
+        state.set("done_n", dn + 1)
+        k += 1
+
+# 并发探活：只判断「TCP 能否连上」，不发送任何字节 —— 因此不会产生运行时错误
+def pfd_probe_parallel(peers, nworkers, budget_ms):
+    var state = {}
+    state.set("done_n", 0)
+    var n = len(peers)
+    var K = nworkers
+    if K > n:
+        K = n
+    if K < 1:
+        K = 1
+    var w = 0
+    while w < K:
+        var idxs = []
+        var j = w
+        while j < n:
+            idxs.append(j)
+            j += K
+        spawn pfd_probe_worker(peers, idxs, state, w)
+        w += 1
+    var t0 = now_ms()
+    while true:
+        var dn = 0
+        if state.has("done_n"):
+            dn = int(state["done_n"])
+        if dn >= n:
+            break
+        if now_ms() - t0 > budget_ms:
+            break
+        sleep(120)
+    var dn2 = 0
+    if state.has("done_n"):
+        dn2 = int(state["done_n"])
+    print("  [probe] 并发=" + str(K) + " 已探=" + str(dn2) + "/" + str(n) + " 用时=" + str(now_ms() - t0) + "ms")
+    return state
+
+# 主协程串行抓元数据：只有 TCP 已探活可达的 peer 才进来，且每步都在 try/catch 内
+def pfd_bt_fetch_metadata(peers, ih, pid, nworkers, budget_ms):
+    var alive = pfd_probe_parallel(peers, nworkers, 40000)
+    var t0 = now_ms()
+    var tried = 0
+    var hs_ok = 0
+    var ut_ok = 0
+    var errs = 0
+    var info = {}
+    var i = 0
+    while i < len(peers):
+        if len(info) > 0:
+            break
+        var p = peers[i]
+        var key = str(p["ip"]) + ":" + str(p["port"])
+        if alive.has(key):
+            tried += 1
+            var fd = -1
+            try:
+                var co = {}
+                co.set("timeout_ms", 2500)
+                var cd = tcp_connect_ex(str(p["ip"]), int(p["port"]), co)
+                if type(cd) == "dict" and cd.has("ok") and cd["ok"]:
+                    fd = int(cd["fd"])
+            catch e1:
+                fd = -1
+            if fd >= 0:
+                try:
+                    pfd_sock_rd_to(fd, 2000)
+                    var hs = false
+                    try:
+                        hs = pfd_bt_handshake(fd, ih, pid)
+                    catch eh:
+                        hs = false
+                    if hs:
+                        hs_ok += 1
+                        var pm = pfd_bt_ext_hello(fd)
+                        if int(pm["ut_metadata"]) >= 0:
+                            ut_ok += 1
+                            var inf = pfd_bt_get_metadata(fd, ih, pm)
+                            if type(inf) == "dict" and len(inf) > 0:
+                                info = inf
+                                PFD_BT_META_FROM = key
+                                print("  metadata <- " + key)
+                catch e2:
+                    errs += 1
+                try:
+                    tcp_close(fd)
+                catch ec:
+                    fd = -1
+            if now_ms() - t0 > budget_ms:
+                print("  [meta] 预算 " + str(budget_ms) + "ms 用尽，停扫")
+                break
+        i += 1
+    var el = now_ms() - t0
+    print("  [meta] 可达 peer 中实试=" + str(tried) + " 握手成功=" + str(hs_ok) + " 支持ut_metadata=" + str(ut_ok) + " 异常=" + str(errs) + " 用时=" + str(el) + "ms")
+    return info
+
 def pfd_cmd_magnet(uri, out, dir):
     if uri == "":
         print("error: 缺少 magnet")
@@ -416,51 +651,43 @@ def pfd_cmd_magnet(uri, out, dir):
     print("MAGNET info_hash=" + str(bytes_to_hex(ih)))
     var hpid = sha1(str(now_ms()))
     var pid = bytes("-PF0100-" + hpid[0:12])
-    var peers = pfd_dht_lookup(ih)
-    if len(peers) == 0 and len(mg["trackers"]) > 0:
-        peers = pfd_bt_get_peers_any(mg["trackers"], ih, pid, 0)
-    print("peers=" + str(len(peers)))
+    # ---- peer 来源 1：DHT ----
+    var dpeers = pfd_dht_lookup(ih)
+    print("dht peers=" + str(len(dpeers)))
+    # ---- peer 来源 2：tracker（磁力自带 tr + 内置公共 tracker 兜底）----
+    # W57：原实现只在「DHT 一个 peer 都没拿到」时才查 tracker，而 DHT 常常能返回几十个
+    #   不可达的 peer ⇒ tracker 永远不被调用。两路必须都查、合并、去重。
+    var trs = []
+    var ti = 0
+    while ti < len(mg["trackers"]):
+        trs.append(mg["trackers"][ti])
+        ti += 1
+    var dts = pfd_bt_default_trackers()
+    ti = 0
+    while ti < len(dts):
+        trs.append(dts[ti])
+        ti += 1
+    var tpeers = pfd_bt_get_peers_all(trs, ih, pid, 0, 4)
+    print("tracker peers=" + str(len(tpeers)))
+    # ---- 合并去重（DHT/PEX/多 tracker 会给出大量重复 ip:port）----
+    var raw = []
+    ti = 0
+    while ti < len(dpeers):
+        raw.append(dpeers[ti])
+        ti += 1
+    ti = 0
+    while ti < len(tpeers):
+        raw.append(tpeers[ti])
+        ti += 1
+    var peers = pfd_peers_dedupe(raw)
+    var pg = "peers=" + str(len(peers)) + " (dht " + str(len(dpeers)) + " + tr " + str(len(tpeers)) + "，去重前 " + str(len(raw)) + ")"
+    print(pg)
     if len(peers) == 0:
         print("error: 无可用 peer")
         exit(1)
-    var info = {}
-    var fd = -1
-    var i = 0
-    while i < len(peers):
-        var __conn = false
-        try:
-            var __co = {}
-            __co.set("timeout_ms", 5000)
-            var __cd = tcp_connect_ex(str(peers[i]["ip"]), int(peers[i]["port"]), __co)
-            if type(__cd) == "dict" and __cd.has("ok") and __cd["ok"]:
-                fd = int(__cd["fd"])
-                __conn = true
-        catch e:
-            __conn = false
-        if __conn:
-            pfd_sock_rd_to(fd, 6000)   # 元数据/握手阶段用更短的读超时，避免在沉默 peer 上耗 15s
-            var __hs = false
-            try:
-                __hs = pfd_bt_handshake(fd, ih, pid)
-            catch eh:
-                __hs = false
-            if __hs:
-                print("handshake ok: " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
-                try:
-                    var peermeta = pfd_bt_ext_hello(fd)
-                    print("  [dbg] ut_metadata=" + str(peermeta["ut_metadata"]) + " msize=" + str(peermeta["metadata_size"]))
-                    PFD_PEER_PEX_ID = int(peermeta["ut_pex"])
-                    if PFD_PEER_PEX_ID >= 0 and len(peers) > 0:
-                        pfd_bt_send_pex(fd, PFD_PEER_PEX_ID, peers)
-                    info = pfd_bt_get_metadata(fd, ih, peermeta)
-                catch em:
-                    print("  [peer] 扩展/元数据失败: " + str(em))
-            tcp_close(fd)
-            fd = -1
-            if type(info) == "dict" and len(info) > 0:
-                break
-        i += 1
-    if fd < 0 or type(info) != "dict" or len(info) == 0:
+    # ---- 并发抓元数据（K=8 协程抢占，预算 60s）----
+    var info = pfd_bt_fetch_metadata(peers, ih, pid, 8, 60000)
+    if type(info) != "dict" or len(info) == 0:
         print("error: 无法获取元数据（BEP9/10）")
         exit(1)
     var t = pfd_bt_from_info(info, ih, "")
@@ -476,5 +703,25 @@ def pfd_cmd_magnet(uri, out, dir):
     while ai < len(PFD_BT_PEX_PEERS):
         allp.append(PFD_BT_PEX_PEERS[ai])
         ai += 1
+    allp = pfd_peers_dedupe(allp)
+    # W57：把「刚刚确实给了我们元数据的那个 peer」提到首位 ——
+    #   pfd_bt_download_blocks 只取前 4 个 peer 当 worker，前 4 个都是沉默 peer 就等于白跑。
+    var fromp = str(PFD_BT_META_FROM)
+    if fromp != "":
+        var fp = {}
+        var fpi = pfd_find(fromp, ":")
+        if fpi > 0:
+            fp.set("ip", fromp[0:fpi])
+            fp.set("port", int(fromp[fpi + 1:len(fromp)]))
+            var np = []
+            np.append(fp)
+            var ni = 0
+            while ni < len(allp):
+                var ap = allp[ni]
+                if str(ap["ip"]) + ":" + str(ap["port"]) != fromp:
+                    np.append(ap)
+                ni += 1
+            allp = np
+            print("  [dl] 优先使用已验证 peer " + fromp + "（共 " + str(len(allp)) + " 个候选）")
     pfd_bt_download_blocks(allp, t, out, dir)
 
