@@ -194,17 +194,8 @@ def pfd_tcp_set_timeout(fd, ms):
     tcp_opt(fd, o)
 
 def pfd_readn_ex(fd, n):
-    var buf = bytes("")
-    while bytes_len(buf) < n:
-        var r = tcp_recv_ex(fd, n - bytes_len(buf))
-        if r["timeout"]:
-            return {"data": buf, "status": "timeout"}
-        if not r["ok"]:
-            return {"data": buf, "status": "err"}
-        if int(r["n"]) == 0:
-            return {"data": buf, "status": "eof"}
-        buf = bytes_concat(buf, bytes(r["data"]))
-    return {"data": buf, "status": "ok"}
+    # W58：与 bt_transport.pfd_readn_budget 同一实现（轮询可读，不靠 SO_RCVTIMEO）
+    return pfd_readn_budget(fd, n, PFD_BT_TIMEOUT)
 
 def pfd_bt_read_msg_ex(fd):
     var lr = pfd_readn_ex(fd, 4)
@@ -244,17 +235,21 @@ def pfd_bt_block_worker(peer, ctx, wid):
     #   所以连接 / 握手 / 发送全部改用 _ex 版本（返回 dict、不抛），失败就干净退出本 worker，
     #   绝不让 "net: 发送失败" 把整个下载协程干掉。
     var fd = -1
+    var pname = str(peer["ip"]) + ":" + str(peer["port"])
     var __co = {}
     __co.set("timeout_ms", 8000)
     var __cd = tcp_connect_ex(str(peer["ip"]), int(peer["port"]), __co)
     if type(__cd) == "dict" and __cd.has("ok") and __cd["ok"]:
         fd = int(__cd["fd"])
     if fd < 0:
+        # W58：worker 的每条退出路径都必须留痕 —— 否则「批里到底谁死了」只能靠猜
+        print("  [w" + str(wid) + "] connect 失败 " + pname)
         state.set("w" + str(wid), "done")
         return
     pfd_tcp_set_timeout(fd, PFD_BT_TIMEOUT)
     var pid = bytes("-PF0100-" + sha1(str(now_ms()) + str(random_int(1000000)) + str(wid))[0:12])
     if not pfd_bt_handshake_ex(fd, t["info_hash"], pid):
+        print("  [w" + str(wid) + "] 握手失败 " + pname)
         state.set("w" + str(wid), "done")
         tcp_close(fd)
         return
@@ -269,7 +264,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
     # W57：不能再依赖 tcp_opt(read_timeout_ms) 来终止等待 —— 实测该超时对 tcp_recv_ex 不生效，
     #   会一直阻塞（进程卡 4 分钟无输出）。改成 fd_wait 轮询 + 自己算截止时间。
     var __u0 = now_ms()
-    while now_ms() - __u0 < 20000:
+    while now_ms() - __u0 < 65000:
         if len(fd_wait(fd, 400)) == 0:
             continue
         var m0 = pfd_bt_read_msg_ex(fd)
@@ -279,10 +274,11 @@ def pfd_bt_block_worker(peer, ctx, wid):
             unchoked = true
             break
     if not unchoked:
-        print("  [w" + str(wid) + "] 20s 未被 unchoke，换 peer")
+        print("  [w" + str(wid) + "] 65s 未被 unchoke，换 peer " + pname)
         state.set("w" + str(wid), "done")
         tcp_close(fd)
         return
+    print("  [w" + str(wid) + "] unchoked ← " + pname)
     var outstanding = 0
     var W = 16
     var inflight = []
@@ -317,6 +313,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
                 break
             var bl = blocks[found]
             if not pfd_bt_send_req_ex(fd, int(bl[0]), int(bl[1]), int(bl[2])):
+                print("  [w" + str(wid) + "] 发请求失败 " + pname)
                 state.set("w" + str(wid), "done")
                 tcp_close(fd)
                 return
@@ -340,6 +337,7 @@ def pfd_bt_block_worker(peer, ctx, wid):
         idle = 0
         var mm = pfd_bt_read_msg_ex(fd)
         if mm["id"] == -1:
+            print("  [w" + str(wid) + "] 读失败(" + str(mm["status"]) + ")，退出 " + pname)
             var ii = 0
             while ii < len(inflight):
                 if claimed.has(inflight[ii]):
@@ -505,10 +503,10 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     # W57：原来只取前 4 个 peer 当 worker，一旦这 4 个都不是做种者（BT 里绝大多数 peer
     #   只下载不分享），整个下载就永远动不了 —— 实测 4 分钟零字节。
     #   改成「分批轮换」：每批 4 个，一批里都没人给数据就换下一批，最多 6 批。
-    var K = 4
+    var K = 6
     var cur = 0
     var batch = 0
-    var maxbatch = 6
+    var maxbatch = 10
     var done_all = false
     while batch < maxbatch and cur < len(peers) and not done_all:
         batch += 1
@@ -521,6 +519,13 @@ def pfd_bt_download_blocks(peers, t, out, dir):
             w += 1
         var want = w
         print("  [dl] 第 " + str(batch) + " 批：派 " + str(want) + " 个 peer（累计 " + str(cur) + "/" + str(len(peers)) + "）")
+        # W58：这一层的等待必须自带墙钟截止 + 心跳，不能只靠 worker 自报「我结束了」。
+        #   实测（hongfuyuan）：3 个 worker 快速退出、第 4 个卡在等对端，于是 wdone 永远
+        #   差 1，整批静默挂死 3.5 分钟、零输出、零落盘 —— 「谁死了」完全不可见。
+        var __b0 = now_ms()
+        var __hb = 0
+        var __pg = -1
+        var __lp = now_ms()
         while true:
             var okc = 0
             var errf = false
@@ -547,6 +552,17 @@ def pfd_bt_download_blocks(peers, t, out, dir):
                 done_all = true
                 break
             if wdone >= want:
+                break
+            var __el = now_ms() - __b0
+            # 只有「片数在涨」才算有进展 —— 真在下载的批次绝不能被截止时间打断
+            if okc > __pg:
+                __pg = okc
+                __lp = now_ms()
+            if __el - __hb >= 10000:
+                __hb = __el
+                print("  [dl] 第 " + str(batch) + " 批 " + str(__el / 1000) + "s：完成 " + str(okc) + "/" + str(npieces) + " 片，worker 已退 " + str(wdone) + "/" + str(want))
+            if now_ms() - __lp >= 110000:
+                print("  [dl] 第 " + str(batch) + " 批 110s 无进展（worker 存活 " + str(want - wdone) + "），换下一批")
                 break
             sleep(150)
     if not done_all:

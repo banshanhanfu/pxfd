@@ -5,14 +5,54 @@ def pfd_sock_rd_to(fd, ms):
     o.set("nodelay", true)
     tcp_opt(fd, o)
 
-def pfd_tcp_readn(fd, n):
+# ============================================================
+# W58：读满 n 字节只有这一个实现 —— 必须自己轮询可读
+#   真机取证（D:\tmp\bt_w58\dbg.log，hongfuyuan）：对端把 68 字节握手拆成
+#   20 + 28 + 20 三段发出，第三段到达前的 recv 返回 0 字节，旧实现把「还没到」
+#   判成「对端已断」⇒ 握手直接判死。同一批 peer 的握手成功率因此在 2/5 ~ 0/22
+#   之间抖动（同一份代码、同一网络，只是 peer 的分包习惯不同）。
+#   正确姿势：fd_wait(fd, 剩余预算) 等到可读再 recv；
+#   只有「poll 报可读 且 recv 返回 0 字节」才是真 EOF（对端 FIN）。
+#   这样既不依赖 SO_RCVTIMEO 的平台差异（Linux 返回 EAGAIN、Windows 返回
+#   WSAETIMEDOUT，上层看到的形状不同），也不会把「晚到」误算成「断开」。
+# ============================================================
+var PFD_HS_READ_MS = 3000
+# W58：探活阶段「TCP 真的连上过」的 peer 集合（ip:port → true）。
+#   实测（hongfuyuan，Win11 ISO 磁力）：116 个探到的 peer 里只有 1 个真的能连上，
+#   下载阶段如果按原始列表轮换，10 批全砸在死 peer 上 —— 实测 6 批零字节。
+var PFD_ALIVE = {}
+
+def pfd_readn_budget(fd, n, budget_ms):
     var buf = bytes("")
+    var t0 = now_ms()
     while bytes_len(buf) < n:
-        var c = tcp_recv(fd, n - bytes_len(buf))
-        if len(c) == 0:
-            return buf
-        buf = bytes_concat(buf, bytes(c))
-    return buf
+        var left = budget_ms - (now_ms() - t0)
+        if left <= 0:
+            return {"data": buf, "status": "timeout"}
+        var ready = fd_wait(fd, left)
+        if type(ready) != "list":
+            return {"data": buf, "status": "err"}
+        if len(ready) == 0:
+            return {"data": buf, "status": "timeout"}
+        var r = tcp_recv_ex(fd, n - bytes_len(buf))
+        if type(r) != "dict" or not r.has("ok"):
+            return {"data": buf, "status": "err"}
+        if not r["ok"]:
+            # 可读事件到了但缓冲被别的读者取走（EAGAIN/EWOULDBLOCK）⇒ 预算内重试
+            if r.has("timeout") and r["timeout"]:
+                continue
+            return {"data": buf, "status": "err"}
+        var nn = 0
+        if r.has("n"):
+            nn = int(r["n"])
+        if nn == 0:
+            return {"data": buf, "status": "eof"}
+        buf = bytes_concat(buf, bytes(r["data"]))
+    return {"data": buf, "status": "ok"}
+
+# 兼容旧签名：返回已读到的字节（读不满即失败，与旧语义一致）
+def pfd_tcp_readn(fd, n):
+    return bytes(pfd_readn_budget(fd, n, PFD_BT_TIMEOUT)["data"])
 
 def pfd_bt_handshake(fd, ih, pid):
     var p = int_to_bytes(19, 1)
@@ -27,7 +67,8 @@ def pfd_bt_handshake(fd, ih, pid):
     p = bytes_concat(p, ih)
     p = bytes_concat(p, pid)
     tcp_send(fd, p)
-    var resp = pfd_tcp_readn(fd, 68)
+    # W58：握手只给 3s —— 沉默 peer 不能让元数据扫描退化成 22×15s
+    var resp = bytes(pfd_readn_budget(fd, 68, PFD_HS_READ_MS)["data"])
     if bytes_len(resp) < 68:
         return false
     if bytes_get(resp, 0) != 19:
@@ -73,27 +114,7 @@ def pfd_send_all_ex(fd, data):
     return true
 
 def pfd_readn_safe(fd, n):
-    var buf = bytes("")
-    while bytes_len(buf) < n:
-        var r = tcp_recv_ex(fd, n - bytes_len(buf))
-        if type(r) != "dict":
-            return {"data": buf, "status": "err"}
-        if not r.has("ok"):
-            return {"data": buf, "status": "err"}
-        if not r["ok"]:
-            return {"data": buf, "status": "err"}
-        var is_to = false
-        if r.has("timeout"):
-            is_to = r["timeout"]
-        if is_to:
-            return {"data": buf, "status": "timeout"}
-        var nn = 0
-        if r.has("n"):
-            nn = int(r["n"])
-        if nn == 0:
-            return {"data": buf, "status": "eof"}
-        buf = bytes_concat(buf, bytes(r["data"]))
-    return {"data": buf, "status": "ok"}
+    return pfd_readn_budget(fd, n, PFD_BT_TIMEOUT)
 
 def pfd_bt_handshake_ex(fd, ih, pid):
     var p = int_to_bytes(19, 1)
@@ -106,7 +127,7 @@ def pfd_bt_handshake_ex(fd, ih, pid):
     p = bytes_concat(p, pid)
     if not pfd_send_all_ex(fd, p):
         return false
-    var rr = pfd_readn_safe(fd, 68)
+    var rr = pfd_readn_budget(fd, 68, PFD_HS_READ_MS)
     if str(rr["status"]) != "ok":
         return false
     var resp = bytes(rr["data"])
@@ -578,6 +599,7 @@ def pfd_probe_parallel(peers, nworkers, budget_ms):
     var dn2 = 0
     if state.has("done_n"):
         dn2 = int(state["done_n"])
+    PFD_ALIVE = state
     print("  [probe] 并发=" + str(K) + " 已探=" + str(dn2) + "/" + str(n) + " 用时=" + str(now_ms() - t0) + "ms")
     return state
 
@@ -723,5 +745,28 @@ def pfd_cmd_magnet(uri, out, dir):
                 ni += 1
             allp = np
             print("  [dl] 优先使用已验证 peer " + fromp + "（共 " + str(len(allp)) + " 个候选）")
+    # W58：探活通过（TCP 真的连上过）的 peer 全部前置，剩下的排后面。
+    var alivep = []
+    var deadp = []
+    var oi = 0
+    while oi < len(allp):
+        var ap2 = allp[oi]
+        if PFD_ALIVE.has(str(ap2["ip"]) + ":" + str(ap2["port"])):
+            alivep.append(ap2)
+        else:
+            deadp.append(ap2)
+        oi += 1
+    var ordp = []
+    oi = 0
+    while oi < len(alivep):
+        ordp.append(alivep[oi])
+        oi += 1
+    oi = 0
+    while oi < len(deadp):
+        ordp.append(deadp[oi])
+        oi += 1
+    if len(ordp) == len(allp):
+        allp = ordp
+    print("  [dl] 候选 " + str(len(allp)) + " 个，其中探活通过 " + str(len(alivep)) + " 个优先")
     pfd_bt_download_blocks(allp, t, out, dir)
 
