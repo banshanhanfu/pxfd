@@ -422,6 +422,7 @@ def main():
         var dport = 6881
         var dttl = 900
         var dmaint = 30000
+        var dfile = ""
         var i9 = 2
         while i9 < len(a):
             var t9 = a[i9]
@@ -437,8 +438,18 @@ def main():
                 i9 += 1
                 if i9 < len(a):
                     dmaint = int(a[i9])
+            elif t9 == "--dht-file":
+                i9 += 1
+                if i9 < len(a):
+                    dfile = a[i9]
             i9 += 1
-        pfd_cmd_dht_node(dport, dttl, dmaint)
+        if dfile == "":
+            var hh = env("HOME")
+            if hh != null:
+                dfile = str(hh) + "/.pxfd/dht.dat"
+            else:
+                dfile = "/tmp/.pxfd/dht.dat"
+        pfd_cmd_dht_node(dport, dttl, dmaint, dfile)
         exit(0)
     print("unknown subcommand: " + sub)
     pfd_usage()

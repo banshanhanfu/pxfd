@@ -199,18 +199,51 @@ def pfd_dhtn_handler(ip, port, data):
     resp.set("r", r)
     return pfd_bt_enc(resp)
 
-def pfd_dhtn_maintain(ttl_ms, interval_ms):
+def pfd_dhtn_save(path):
+    var out = ""
+    var i = 0
+    while i < len(PFD_DHTN_RT):
+        var b = PFD_DHTN_RT[i]
+        var j = 0
+        while j < len(b):
+            var nd = b[j]
+            out = out + bytes_to_hex(bytes(nd["id"])) + " " + str(nd["ip"]) + " " + str(int(nd["port"])) + " " + str(int(nd["lastseen"])) + "\n"
+            j += 1
+        i += 1
+    write_file(path, out)
+
+def pfd_dhtn_load(path):
+    if not exists(path):
+        return
+    var lines = split(read_file(path), "\n")
+    for ln in lines:
+        var l = pfd_trim(ln)
+        if l == "":
+            continue
+        var f = split(l, " ")
+        if len(f) >= 3:
+            var nid = pfd_hex_to_bytes(f[0])
+            if bytes_len(nid) == 20:
+                pfd_dhtn_add(nid, f[1], int(f[2]))
+
+def pfd_dhtn_maintain(ttl_ms, interval_ms, savepath):
     while true:
         sleep(interval_ms)
         pfd_dhtn_evict(ttl_ms)
+        if savepath != "":
+            pfd_dhtn_save(savepath)
         var n = pfd_dhtn_nodes()
         print("[dht-node] RT nodes=" + str(len(n)) + " buckets=" + str(len(PFD_DHTN_RT)))
 
-def pfd_cmd_dht_node(port, ttl_sec, maint_ms):
+def pfd_cmd_dht_node(port, ttl_sec, maint_ms, savepath):
     PFD_DHT_ID = pfd_node_id()
     PFD_DHTN_SECRET = pfd_node_id()
     var info = "DHT node on udp/" + str(port) + " id=" + bytes_to_hex(PFD_DHT_ID)
     print(info + " ttl=" + str(ttl_sec) + "s")
-    spawn pfd_dhtn_maintain(ttl_sec * 1000, maint_ms)
+    if savepath != "":
+        pfd_mkdirs(pfd_dirname(savepath))
+        pfd_dhtn_load(savepath)
+        print("[dht-node] loaded " + str(len(pfd_dhtn_nodes())) + " nodes from " + savepath)
+    spawn pfd_dhtn_maintain(ttl_sec * 1000, maint_ms, savepath)
     udp_serve(port, pfd_dhtn_handler)
 

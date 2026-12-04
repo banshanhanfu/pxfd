@@ -53,6 +53,7 @@
 - [x] M37 HTTP 增强：**chunked 流式解码**、**`--save-cookies`(Netscape)**、**netrc(`--netrc`/`--netrc-file`)**、**`--http-user`/`--http-passwd`(Basic)**
 - [x] M38 RPC 完整度：JSON-RPC over **WebSocket 收请求**（多请求/多播）、`getPeers/getServers` **真实值**、`shutdown/forceShutdown` **真关**、`addMetalink` **全量(多文件/多源回退/哈希校验)**
 - [x] M39 做种上传限速：`--seed-rate`（字节/秒，或全局 `max-overall-upload-limit`）对 seeding 上传按令牌桶节流（发送前限速）
+- [x] M40 DHT 路由表持久化（dht.dat）：`pxfd dht-node --dht-file` 启动加载路由表 + 维护任务周期落盘；重启恢复
 
 ## 构建与运行
 
@@ -72,8 +73,15 @@ src/build/main serve --rpc-listen 127.0.0.1:6800 --rpc-secret CHANGE_ME [--rpc-w
 ## 目录
 
 ```
-src/main.px     # 入口 + 子命令（随里程碑拆分到 cli/ engine/ transport/ rpc/ …）
-docs/           # 分析 + MVP 规格
+src/            # 15 个按功能拆分的模块（入口 main.px；构建 `px build src/main.px`）
+  main.px       # usage + 子命令分发（运行时自动调用 main()）
+  globals.px    # PFD_* 全局状态
+  core.px       # 工具/配置/HTTP 分段·流式（自写 Range/代理/chunked/netrc/cookie）
+  rpc.px        # job 管理 + aria2 JSON-RPC(HTTP) + WebSocket（通知/收请求）
+  hls.px dash.px metalink.px ftp.px            # 各协议下载
+  bt_core.px dht.px bt_transport.px bt_sched.px seed.px dhtnode.px  # BT/DHT/做种/DHT节点
+  webui.px      # 内置 Web UI（base64 内嵌）
+docs/           # 分析 / MVP 规格 / aria2 对比 / PuXian 缺陷
 ```
 
 ## 许可
@@ -83,7 +91,7 @@ docs/           # 分析 + MVP 规格
 ## 已知限制 / 暂缓（诚实记录）
 - **uTP（BEP29）暂缓**：uTP 是带 LEDBAT 拥塞控制、可靠重传/选择性 ACK 的完整 UDP 传输层，工作量大；且本沙箱无法用真实 uTP 对端验证，做“自洽 mock 版”不等于可互通。故先不实现，保留在计划中。
 - **DHT 活跃性驱逐**：客户端一次性 lookup 不做主动探活剔除；**常驻 `pxfd dht-node`** 采用「last-seen TTL 被动淘汰」绕开 `udp_recv` 无超时（PX-010）——收到某节点的任何 KRPC 即刷新其 last-seen，维护任务定时清理超时节点；桶满时优先淘汰最旧（超 TTL）节点。
-- **DHT 加入/退出**：路由表为进程内临时表（一次性 CLI），退出即释放；非常驻节点，故无持久化/graceful leave。
+- **DHT 路由表持久化**：常驻 `pxfd dht-node` 支持 `--dht-file`（默认 `~/.pxfd/dht.dat`）——启动加载、维护任务周期落盘、重启恢复；客户端一次性 lookup 仍不落盘。
 - **bt 的 PEX 为接收优先**：下载中解析对端 PEX 学习 peer；主动发送 PEX 主要在 magnet 流程中触发。
 - **慢块抢占 / 超时回收**：①claim 时间戳 + 空闲 peer 抢占（`--steal-ms`，冗余竞赛去重）；②**连接级读超时**用 `tcp_recv_ex`+`SO_RCVTIMEO`（`--bt-timeout`）：worker 读超时即视对端停摆，释放其在途块 claim 并退出，供其他 peer 接手（单 peer 停摆会快速报错而非挂起）。
 

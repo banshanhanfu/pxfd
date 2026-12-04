@@ -23,7 +23,7 @@
 | | FTP/SFTP over HTTP Proxy、FTP 续传 | ✗ |
 | 限速 | 下载限速 | ✓（BT `--max-rate`；HTTP `max-overall-download-limit`） |
 | | 上传限速 | ✓（`--seed-rate` / 全局 `max-overall-upload-limit` 令牌桶节流） |
-| BitTorrent | DHT（mainline，**路由表持久化 dht.dat**） | DHT✓（Kademlia + 常驻节点）；**dht.dat 持久化 ✗** |
+| BitTorrent | DHT（mainline，**路由表持久化 dht.dat**） | DHT✓（Kademlia + 常驻节点 + **dht.dat 持久化 ✓ `--dht-file`**） |
 | | PEX | ✓ |
 | | **UDP tracker** | ✓（BEP15，自研） |
 | | **Multi-Tracker（多 tier）** | ✓（announce-list 解析 + 逐个尝试） |
@@ -47,11 +47,12 @@
 - **HTTP/3 潜力**（builtin H3，x86；aarch64 待库）。
 - uTP：aria2 **也不支持**，不算差距。
 
-## 三、优先级（面向 Motrix 端侧后端）
-1. **BT 可达性**：UDP tracker ✓（已补）、Multi-Tracker ✓（已补）。
-2. HTTP 兼容：流式走代理 ✓（已补）；待补 **gzip/deflate、chunked、keep-alive、Cookie 文件/netrc**。
-3. RPC 完整度：**JSON-RPC over WS 收请求**、`getPeers/getServers` 真实值、`shutdown` 真关、`addMetalink` 全量。
-4. 做种质量：**上传限速、简单 choking/optimistic-unchoke**。
-5. `--input-file` 读 URI 列表。
-6. 大件（按需）：Fast Extension、MSE 加密、选择性下载、dht.dat 持久化、IPv6/HE。
+## 三、实现进度与剩余缺口（面向 Motrix 端侧后端）
+**已补齐**：BT UDP tracker / Multi-Tracker / PEX / 多 peer 块级调度 / 慢块抢占 / 连接超时回收 / 做种(单·多文件+上传限速) / DHT `dht.dat` 持久化；HTTP chunked 流式 / 代理(流式) / Cookie 文件加载·保存 / netrc / HTTP Basic；RPC（WS 收请求、getPeers/getServers 真实、shutdown 真关、addMetalink 全量）；`--input-file`。
+
+**仍待补（按优先级）**：
+1. HTTP：**keep-alive**（自研流式现用 `Connection: close`）、**gzip/deflate 解码**（现 `Accept-Encoding: identity`；整段路径依赖 builtin）。
+2. 做种质量：**choking / optimistic-unchoke**、**WEB-Seed(BEP17)**。
+3. RPC：`changeUri` 真实现（现 `[0,0]` 桩）、XML-RPC、session 保存/恢复。
+4. 大件（按需）：Fast Extension(BEP6)、MSE 加密、选择性下载(select-file)、IPv6/HE。
 - 受运行时限制：SFTP（PX-009，待 PuXian 补 SSH 栈）、MSE 加密（需密码学栈）。
