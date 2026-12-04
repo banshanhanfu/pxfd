@@ -143,7 +143,16 @@ def pfd_bt_peers(announce, ih, pid, length):
     var q2 = "&peer_id=" + pfd_url_enc_bytes(pid) + "&port=6881&uploaded=0&downloaded=0"
     var q3 = "&left=" + str(length) + "&compact=1"
     var url = announce + sep + q1 + q2 + q3
-    var resp = http_request(url, "GET")
+    var resp = {}
+    try:
+        resp = http_request(url, "GET")
+    catch e:
+        print("error: tracker 请求失败: " + str(e))
+        return []
+    # W56：tracker 失败时 http_request 可能返回字符串而非 dict ⇒ 直接索引会 R1002 杀进程
+    if type(resp) != "dict" or not resp.has("status"):
+        print("error: tracker 响应异常（非 dict）")
+        return []
     if int(resp["status"]) != 200:
         print("error: tracker HTTP " + str(resp["status"]))
         return []

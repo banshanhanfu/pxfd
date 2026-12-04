@@ -6,6 +6,11 @@ def pfd_node_id():
     var mix = str(now_ms()) + str(random_int(1000000)) + str(random_int(1000000))
     return pfd_hex_to_bytes(sha1(mix))
 
+# W56：DHT KRPC 的单次等待预算。udp_recv 是裸 recvfrom（阻塞、无超时、PuXian 无 udp_opt），
+#       所以必须 fd_wait 到可读再收；不响应的节点直接跳过。
+def pfd_dht_tmo():
+    return 1200
+
 def pfd_krpc(ip, port, qname, qargs):
     var sock = udp_open()
     var q = {}
@@ -13,15 +18,30 @@ def pfd_krpc(ip, port, qname, qargs):
     q.set("y", bytes("q"))
     q.set("q", bytes(qname))
     q.set("a", qargs)
-    udp_send(sock, ip, port, pfd_bt_enc(q))
+    var __sent = true
+    try:
+        udp_send(sock, ip, port, pfd_bt_enc(q))
+    catch e:
+        __sent = false
+    if not __sent:
+        udp_close(sock)
+        return {}
+    var __ready = fd_wait(sock, pfd_dht_tmo())
+    if len(__ready) == 0:
+        udp_close(sock)
+        return {}
     var resp = udp_recv(sock, 1500)
     udp_close(sock)
     if resp == null:
         return {}
-    var r = pfd_bt_dec(bytes(resp["data"]), 0)[0]
-    if type(r) == "dict" and r.has("r"):
-        return r["r"]
-    return {}
+    var __out = {}
+    try:
+        var __r = pfd_bt_dec(bytes(resp["data"]), 0)[0]
+        if type(__r) == "dict" and __r.has("r"):
+            __out = __r["r"]
+    catch e:
+        __out = {}
+    return __out
 
 def pfd_dht_parse_nodes(nb):
     var out = []
@@ -183,8 +203,9 @@ def pfd_dht_lookup(ih):
     pfd_dht_ensure_id()
     var seeds = PFD_BT_NODES
     if len(seeds) == 0:
-        seeds = ["router.bittorrent.com:6881",
-            "dht.transmissionbt.com:6881", "router.utorrent.com:6881"]
+        seeds = ["dht.transmissionbt.com:6881",
+            "router.bittorrent.com:6881", "router.utorrent.com:6881",
+            "dht.libtorrent.org:25401"]
     var si = 0
     while si < len(seeds):
         var hp = str(seeds[si])

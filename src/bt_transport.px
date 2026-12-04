@@ -1,3 +1,10 @@
+# W56：给已建立的对端连接设读超时（tcp_recv 收到超时会返回空串 ⇒ 上层按 EOF 处理，换下一个 peer）
+def pfd_sock_rd_to(fd, ms):
+    var o = {}
+    o.set("read_timeout_ms", ms)
+    o.set("nodelay", true)
+    tcp_opt(fd, o)
+
 def pfd_tcp_readn(fd, n):
     var buf = bytes("")
     while bytes_len(buf) < n:
@@ -10,7 +17,13 @@ def pfd_tcp_readn(fd, n):
 def pfd_bt_handshake(fd, ih, pid):
     var p = int_to_bytes(19, 1)
     p = bytes_concat(p, bytes("BitTorrent protocol"))
-    p = bytes_concat(p, int_to_bytes(0, 8))
+    # W56（pxfd 缺陷）：reserved 8 字节全 0 ⇒ 对端认为我们不支持扩展协议，
+    #   于是永远不回 BEP-10 扩展握手 ⇒ ut_metadata 永远 -1 ⇒ magnet 拿不到元数据。
+    #   第 6 个字节（index 5）的 0x10 位 = 扩展协议（BEP-10）。
+    var __resv = int_to_bytes(0, 5)
+    __resv = bytes_concat(__resv, int_to_bytes(16, 1))
+    __resv = bytes_concat(__resv, int_to_bytes(0, 2))
+    p = bytes_concat(p, __resv)
     p = bytes_concat(p, ih)
     p = bytes_concat(p, pid)
     tcp_send(fd, p)
@@ -414,18 +427,38 @@ def pfd_cmd_magnet(uri, out, dir):
     var fd = -1
     var i = 0
     while i < len(peers):
-        fd = tcp_connect(str(peers[i]["ip"]), int(peers[i]["port"]))
-        if pfd_bt_handshake(fd, ih, pid):
-            print("handshake ok: " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
-            var peermeta = pfd_bt_ext_hello(fd)
-            PFD_PEER_PEX_ID = int(peermeta["ut_pex"])
-            if PFD_PEER_PEX_ID >= 0 and len(peers) > 0:
-                pfd_bt_send_pex(fd, PFD_PEER_PEX_ID, peers)
-            info = pfd_bt_get_metadata(fd, ih, peermeta)
+        var __conn = false
+        try:
+            var __co = {}
+            __co.set("timeout_ms", 5000)
+            var __cd = tcp_connect_ex(str(peers[i]["ip"]), int(peers[i]["port"]), __co)
+            if type(__cd) == "dict" and __cd.has("ok") and __cd["ok"]:
+                fd = int(__cd["fd"])
+                __conn = true
+        catch e:
+            __conn = false
+        if __conn:
+            pfd_sock_rd_to(fd, 6000)   # 元数据/握手阶段用更短的读超时，避免在沉默 peer 上耗 15s
+            var __hs = false
+            try:
+                __hs = pfd_bt_handshake(fd, ih, pid)
+            catch eh:
+                __hs = false
+            if __hs:
+                print("handshake ok: " + str(peers[i]["ip"]) + ":" + str(peers[i]["port"]))
+                try:
+                    var peermeta = pfd_bt_ext_hello(fd)
+                    print("  [dbg] ut_metadata=" + str(peermeta["ut_metadata"]) + " msize=" + str(peermeta["metadata_size"]))
+                    PFD_PEER_PEX_ID = int(peermeta["ut_pex"])
+                    if PFD_PEER_PEX_ID >= 0 and len(peers) > 0:
+                        pfd_bt_send_pex(fd, PFD_PEER_PEX_ID, peers)
+                    info = pfd_bt_get_metadata(fd, ih, peermeta)
+                catch em:
+                    print("  [peer] 扩展/元数据失败: " + str(em))
+            tcp_close(fd)
+            fd = -1
             if type(info) == "dict" and len(info) > 0:
                 break
-        tcp_close(fd)
-        fd = -1
         i += 1
     if fd < 0 or type(info) != "dict" or len(info) == 0:
         print("error: 无法获取元数据（BEP9/10）")
@@ -433,7 +466,7 @@ def pfd_cmd_magnet(uri, out, dir):
     var t = pfd_bt_from_info(info, ih, "")
     var mh = "metadata ok: name=" + str(t["name"]) + " length=" + str(t["length"])
     print(mh + " piece_len=" + str(t["piece_length"]))
-    tcp_close(fd)
+    # fd 已在循环内关闭（W56）
     var allp = []
     var ai = 0
     while ai < len(peers):
