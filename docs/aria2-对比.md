@@ -22,7 +22,7 @@
 | | HTTPS 自定义 CA / 客户端证书 | ✗ |
 | | FTP/SFTP over HTTP Proxy、FTP 续传 | ✗ |
 | 限速 | 下载限速 | ✓（BT `--max-rate`；HTTP `max-overall-download-limit`） |
-| | 上传限速 | ✗（做种不限速） |
+| | 上传限速 | ✓（`--seed-rate` / 全局 `max-overall-upload-limit` 令牌桶节流） |
 | BitTorrent | DHT（mainline，**路由表持久化 dht.dat**） | DHT✓（Kademlia + 常驻节点）；**dht.dat 持久化 ✗** |
 | | PEX | ✓ |
 | | **UDP tracker** | ✓（BEP15，自研） |
@@ -30,7 +30,7 @@
 | | Fast Extension(BEP6)、MSE/PE 加密、WEB-Seed(BEP17)、LPD | ✗ |
 | | 选择性下载（multi-file/Metalink select） | ✗ |
 | | 磁力链元数据交换(BEP9/10) | ✓ |
-| | 做种 | ✓（单/多文件；无 choking/optimistic/上传限速/web-seed） |
+| | 做种 | ✓（单/多文件 + 上传限速；无 choking/optimistic-unchoke/web-seed） |
 | RPC | JSON-RPC over HTTP | ✓ |
 | | JSON-RPC over WebSocket（收请求） | ✓（收请求 + 通知） |
 | | XML-RPC | ✗ |

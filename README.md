@@ -52,6 +52,7 @@
 - [x] M36 aria2 兼容续补：**`--load-cookies`（Netscape 格式）** + **`--input-file`/`-i` 批量 URL**（`get`）
 - [x] M37 HTTP 增强：**chunked 流式解码**、**`--save-cookies`(Netscape)**、**netrc(`--netrc`/`--netrc-file`)**、**`--http-user`/`--http-passwd`(Basic)**
 - [x] M38 RPC 完整度：JSON-RPC over **WebSocket 收请求**（多请求/多播）、`getPeers/getServers` **真实值**、`shutdown/forceShutdown` **真关**、`addMetalink` **全量(多文件/多源回退/哈希校验)**
+- [x] M39 做种上传限速：`--seed-rate`（字节/秒，或全局 `max-overall-upload-limit`）对 seeding 上传按令牌桶节流（发送前限速）
 
 ## 构建与运行
 

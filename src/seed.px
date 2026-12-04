@@ -19,7 +19,30 @@ def pfd_bt_tracker_announce(announce, ih, pid, port, left):
     var u3 = "&uploaded=0&downloaded=0&left=" + str(left) + "&event=started&compact=1"
     http_request(announce + sep + u1 + u2 + u3, "GET")
 
-def pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid):
+def pfd_ul_throttle(nbytes, rate):
+    if rate <= 0:
+        return
+    var now = now_ms()
+    if int(PFD_UL_LAST) == 0:
+        PFD_UL_LAST = now
+        PFD_UL_TOK = 0.0
+    var elapsed = now - int(PFD_UL_LAST)
+    if elapsed > 0:
+        PFD_UL_TOK = float(PFD_UL_TOK) + float(elapsed) * float(rate) / 1000.0
+        PFD_UL_LAST = now
+    var cap = float(rate)
+    if float(PFD_UL_TOK) > cap:
+        PFD_UL_TOK = cap
+    PFD_UL_TOK = float(PFD_UL_TOK) - float(nbytes)
+    if float(PFD_UL_TOK) < 0.0:
+        var need_ms = int((0.0 - float(PFD_UL_TOK)) * 1000.0 / float(rate))
+        if need_ms < 1:
+            need_ms = 1
+        sleep(need_ms)
+        PFD_UL_LAST = now_ms()
+        PFD_UL_TOK = 0.0
+
+def pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid, rate):
     var hs = pfd_tcp_readn(cfd, 68)
     if bytes_len(hs) < 68:
         tcp_close(cfd)
@@ -54,14 +77,15 @@ def pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid):
                 var data = bytes_slice(fb, off, off + ln)
                 var pm = bytes_concat(int_to_bytes(idx, 4), int_to_bytes(beg, 4))
                 pm = bytes_concat(pm, data)
+                pfd_ul_throttle(bytes_len(data), rate)
                 pfd_bt_send_msg(cfd, 7, pm)
     tcp_close(cfd)
 
-def pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid):
+def pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid, rate):
     var lfd = tcp_listen(port)
     while true:
         var cfd = tcp_accept(lfd)
-        spawn pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid)
+        spawn pfd_bt_seed_conn(cfd, ih, fb, plen, npieces, ourpid, rate)
 
 def pfd_bt_start_seed(t, out, dir, port, seedtime):
     var fb = bytes("")
@@ -112,8 +136,11 @@ def pfd_bt_start_seed(t, out, dir, port, seedtime):
     if len(PFD_DHT_TOKENS) > 0:
         pfd_dht_announce(ih, port)
         print("seed: DHT announce_peer port=" + str(port) + " nodes=" + str(len(PFD_DHT_TOKENS)))
-    print("seeding on tcp/" + str(port) + " (" + str(npieces) + " pieces)")
-    spawn pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid)
+    var srate = int(PFD_BT_SEED_RATE)
+    if srate <= 0:
+        srate = pfd_parse_size(str(PFD_GLOBAL_OPTS["max-overall-upload-limit"]))
+    print("seeding on tcp/" + str(port) + " (" + str(npieces) + " pieces, rate=" + str(srate) + "B/s)")
+    spawn pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid, srate)
     if seedtime > 0:
         sleep(seedtime * 1000)
         print("seeding stop after " + str(seedtime) + "s")

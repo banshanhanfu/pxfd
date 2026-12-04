@@ -377,6 +377,10 @@ def main():
                 i7 += 1
                 if i7 < len(a):
                     PFD_BT_SEED_TIME = int(a[i7])
+            elif t7 == "--seed-rate":
+                i7 += 1
+                if i7 < len(a):
+                    PFD_BT_SEED_RATE = pfd_parse_size(a[i7])
             elif starts_with(t7, "-"):
                 print("warn: 忽略未知选项 " + t7)
             else:
