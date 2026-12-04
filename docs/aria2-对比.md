@@ -32,9 +32,9 @@
 | | 磁力链元数据交换(BEP9/10) | ✓ |
 | | 做种 | ✓（单/多文件；无 choking/optimistic/上传限速/web-seed） |
 | RPC | JSON-RPC over HTTP | ✓ |
-| | JSON-RPC over WebSocket（收请求） | ~（仅通知广播；不收 WS 请求） |
+| | JSON-RPC over WebSocket（收请求） | ✓（收请求 + 通知） |
 | | XML-RPC | ✗ |
-| | 方法齐全（getPeers/getServers 真实值、changeUri 真实现、shutdown 真关、addMetalink 全量） | ~（getPeers/getServers 返回 `[]`；changeUri `[0,0]`；shutdown 空实现） |
+| | 方法齐全（getPeers/getServers 真实值、changeUri 真实现、shutdown 真关、addMetalink 全量） | ~（getPeers/getServers ✓ 真实、shutdown ✓ 真关、addMetalink ✓ 全量多文件；changeUri 仍 `[0,0]` 桩） |
 | | 守护进程、session 保存/恢复、libaria2 | ✗ |
 | 其他 | 从文件/stdin 读 URI 列表、parameterized URI | ✗ |
 | | IPv6 + Happy Eyeballs | ✗ |

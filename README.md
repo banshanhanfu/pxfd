@@ -51,6 +51,7 @@
 - [x] M35 aria2 高价值补齐：BT **Multi-Tracker（announce-list）** + **UDP tracker（BEP15）** + 自研流式支持 **HTTP 代理**（`PFD_PROXY`，仅流式用，避免 builtin 冲突）；新增 `docs/aria2-对比.md`
 - [x] M36 aria2 兼容续补：**`--load-cookies`（Netscape 格式）** + **`--input-file`/`-i` 批量 URL**（`get`）
 - [x] M37 HTTP 增强：**chunked 流式解码**、**`--save-cookies`(Netscape)**、**netrc(`--netrc`/`--netrc-file`)**、**`--http-user`/`--http-passwd`(Basic)**
+- [x] M38 RPC 完整度：JSON-RPC over **WebSocket 收请求**（多请求/多播）、`getPeers/getServers` **真实值**、`shutdown/forceShutdown` **真关**、`addMetalink` **全量(多文件/多源回退/哈希校验)**
 
 ## 构建与运行
 

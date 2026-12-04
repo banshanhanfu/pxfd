@@ -30,14 +30,27 @@ def pfd_job_status(job):
     var conns = "1"
     if st == "active":
         conns = str(int(job["_conns"]))
-    var urls = job["uris"]
-    var furls = []
-    var ui = 0
-    while ui < len(urls):
-        furls.append({"uri": str(urls[ui]), "status": "used"})
-        ui += 1
-    var files = [{"index": "1", "path": path, "length": total, "completedLength": done,
-        "selected": "true", "uris": furls}]
+    var files = []
+    if job.has("_ml_files"):
+        var ml = job["_ml_files"]
+        var mi = 0
+        while mi < len(ml):
+            var mlc = "0"
+            if st == "complete":
+                mlc = str(ml[mi]["length"])
+            files.append({"index": str(mi + 1), "path": str(ml[mi]["path"]),
+                "length": str(ml[mi]["length"]), "completedLength": mlc,
+                "selected": "true", "uris": []})
+            mi += 1
+    else:
+        var urls = job["uris"]
+        var furls = []
+        var ui = 0
+        while ui < len(urls):
+            furls.append({"uri": str(urls[ui]), "status": "used"})
+            ui += 1
+        files.append({"index": "1", "path": path, "length": total, "completedLength": done,
+            "selected": "true", "uris": furls})
     return {"gid": str(job["gid"]), "status": st, "totalLength": total,
         "completedLength": done, "uploadLength": "0",
         "downloadSpeed": str(job["downloadSpeed"]), "uploadSpeed": "0",
@@ -215,6 +228,7 @@ def pfd_job_bt_run(job, t):
     var pid = bytes("-PF0100-" + hpid[0:12])
     var peers = []
     peers = pfd_bt_get_peers_any(t["trackers"], ih, pid, length)
+    job["_peers"] = peers
     if len(peers) == 0:
         job["status"] = "error"
         job["errorCode"] = 3
@@ -334,29 +348,70 @@ def pfd_job_metalink_wrap(job, txt):
     if len(files) == 0:
         job["status"] = "error"
         job["errorCode"] = 1
-        return
-    var f = files[0]
-    var info = pfd_metalink_info(f)
-    var urls = pfd_metalink_urls(f)
-    var name = pfd_sanitize(str(info["name"]))
-    var path = pfd_join(str(job["dir"]), name)
-    job["_path"] = path
-    job["files"] = [{"path": path, "uris": []}]
-    if len(urls) == 0:
-        job["status"] = "error"
-        job["errorCode"] = 1
-        return
-    var ok = pfd_try_download(str(urls[0]), path, 1, 0)
-    if ok:
-        var sz = int(file_size(path))
-        job["totalLength"] = sz
-        job["completedLength"] = sz
-        job["status"] = "complete"
-        pfd_notify("aria2.onDownloadComplete", job["gid"])
-    else:
-        job["status"] = "error"
-        job["errorCode"] = 1
         pfd_notify("aria2.onDownloadError", job["gid"])
+        return
+    var entries = []
+    var mlf = []
+    var total = 0
+    var fi = 0
+    while fi < len(files):
+        var f = files[fi]
+        var info = pfd_metalink_info(f)
+        var urls = pfd_metalink_urls(f)
+        var name = pfd_sanitize(str(info["name"]))
+        var path = pfd_join(str(job["dir"]), name)
+        var sz = 0
+        var fcs = f["children"]
+        var fj = 0
+        while fj < len(fcs):
+            if str(fcs[fj]["name"]) == "size":
+                sz = int(pfd_trim(str(fcs[fj]["text"])))
+            fj += 1
+        entries.append({"info": info, "urls": urls, "path": path, "size": sz})
+        mlf.append({"path": path, "length": sz})
+        total = total + sz
+        fi += 1
+    job["totalLength"] = total
+    job["_ml_files"] = mlf
+    var donebytes = 0
+    var ei = 0
+    while ei < len(entries):
+        if job["_cancel"]:
+            return
+        var e = entries[ei]
+        var urls2 = e["urls"]
+        if len(urls2) == 0:
+            job["status"] = "error"
+            job["errorCode"] = 1
+            pfd_notify("aria2.onDownloadError", job["gid"])
+            return
+        var ok = false
+        var ui = 0
+        while ui < len(urls2):
+            if job["_cancel"]:
+                return
+            if pfd_try_download(str(urls2[ui]), str(e["path"]), 1, 0):
+                ok = true
+                ui = len(urls2)
+            ui += 1
+        if not ok:
+            job["status"] = "error"
+            job["errorCode"] = 1
+            pfd_notify("aria2.onDownloadError", job["gid"])
+            return
+        var i2 = e["info"]
+        if str(i2["algo"]) == "sha256" and str(i2["hash"]) != "":
+            if to_lower(sha256(read_file(str(e["path"])))) != to_lower(str(i2["hash"])):
+                job["status"] = "error"
+                job["errorCode"] = 1
+                pfd_notify("aria2.onDownloadError", job["gid"])
+                return
+        donebytes = donebytes + int(file_size(str(e["path"])))
+        job["completedLength"] = donebytes
+        ei += 1
+    job["totalLength"] = donebytes
+    job["status"] = "complete"
+    pfd_notify("aria2.onDownloadComplete", job["gid"])
 
 def pfd_add_metalink(b64, opts):
     var dir = "."
@@ -560,8 +615,32 @@ def pfd_rpc_one(obj):
             return pfd_rpc_err(id, 1, "getUris needs valid gid")
         var st1 = pfd_job_status(PFD_JOBS[str(args[0])])
         return pfd_rpc_ok(id, st1["files"][0]["uris"])
-    if m == "getPeers" or m == "getServers":
-        return pfd_rpc_ok(id, [])
+    if m == "getPeers":
+        if len(args) < 1 or not PFD_JOBS.has(str(args[0])):
+            return pfd_rpc_err(id, 1, "getPeers needs valid gid")
+        var jp = PFD_JOBS[str(args[0])]
+        var outp = []
+        if jp.has("_peers"):
+            var listp = jp["_peers"]
+            if type(listp) == "list":
+                for pp in listp:
+                    outp.append({"peerId": "-PX0000-000000000000", "ip": str(pp["ip"]),
+                        "port": str(int(pp["port"])), "bitfield": "", "amChoking": "false",
+                        "peerChoking": "false", "downloadSpeed": "0", "uploadSpeed": "0", "seeder": "false"})
+        return pfd_rpc_ok(id, outp)
+    if m == "getServers":
+        if len(args) < 1 or not PFD_JOBS.has(str(args[0])):
+            return pfd_rpc_err(id, 1, "getServers needs valid gid")
+        var js = PFD_JOBS[str(args[0])]
+        var su = js["uris"]
+        if len(su) == 0:
+            return pfd_rpc_ok(id, [])
+        var srv = []
+        var si = 0
+        while si < len(su):
+            srv.append({"uri": str(su[si]), "currentUri": str(su[si]), "downloadSpeed": str(js["downloadSpeed"])})
+            si += 1
+        return pfd_rpc_ok(id, [{"index": "1", "servers": srv}])
     if m == "getOption":
         if len(args) < 1 or not PFD_JOBS.has(str(args[0])):
             return pfd_rpc_err(id, 1, "getOption needs valid gid")
@@ -620,6 +699,7 @@ def pfd_rpc_one(obj):
     if m == "saveSession":
         return pfd_rpc_ok(id, "OK")
     if m == "shutdown" or m == "forceShutdown":
+        spawn pfd_shutdown_soon()
         return pfd_rpc_ok(id, "OK")
     if m == "changeUri":
         return pfd_rpc_ok(id, [0, 0])
@@ -716,7 +796,32 @@ def pfd_rpc_handler(req):
 def pfd_ws_onconn(conn):
     if conn < 0:
         return
-    return
+    while true:
+        var raw = ws_recv(conn)
+        if raw == null:
+            break
+        var s = str(raw)
+        if pfd_trim(s) == "":
+            continue
+        var obj = json_parse(s)
+        var resp = null
+        if type(obj) == "list":
+            var arr = []
+            for it in obj:
+                arr.append(pfd_rpc_one(it))
+            resp = arr
+        elif type(obj) == "dict":
+            if obj.has("method") and str(obj["method"]) == "system.multicall" and obj.has("params"):
+                resp = pfd_rpc_multicall(obj["id"], obj["params"])
+            else:
+                resp = pfd_rpc_one(obj)
+        else:
+            resp = pfd_rpc_err(null, -32700, "parse error")
+        ws_send(conn, json_stringify(resp))
+
+def pfd_shutdown_soon():
+    sleep(300)
+    exit(0)
 
 def pfd_ws_serve_loop(wport):
     ws_serve(wport, pfd_ws_onconn)
