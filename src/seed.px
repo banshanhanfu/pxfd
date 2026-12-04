@@ -138,7 +138,10 @@ def pfd_bt_start_seed(t, out, dir, port, seedtime):
         print("seed: DHT announce_peer port=" + str(port) + " nodes=" + str(len(PFD_DHT_TOKENS)))
     var srate = int(PFD_BT_SEED_RATE)
     if srate <= 0:
-        srate = pfd_parse_size(str(PFD_GLOBAL_OPTS["max-overall-upload-limit"]))
+        if PFD_GLOBAL_OPTS.has("max-overall-upload-limit"):
+            srate = pfd_parse_size(str(PFD_GLOBAL_OPTS["max-overall-upload-limit"]))
+        else:
+            srate = 0
     print("seeding on tcp/" + str(port) + " (" + str(npieces) + " pieces, rate=" + str(srate) + "B/s)")
     spawn pfd_bt_seed_serve(port, ih, fb, plen, npieces, ourpid, srate)
     if seedtime > 0:
