@@ -1,7 +1,7 @@
 # pxfd MVP 规格（v0.1）
 
 > 状态：**决策已锁定**（2026-11-30）· 本文件为实现前基线（**不含实现代码**）。
-> **注（后续更新）**：本文件为早期 MVP 决策基线（历史存档）；实际实现已远超 MVP（含 BitTorrent / DASH / HLS(+AES) / Metalink / FTP / DHT / 做种 / RPC 完整度 / Web UI 等）。当前实现状态以 [`../README.md`](../README.md) 里程碑与 [`aria2-对比.md`](aria2-对比.md) 为准。
+> **注（后续更新）**：本文件为早期 MVP 决策基线（历史存档）；实际实现已远超 MVP（含 BitTorrent / DASH / HLS(+AES) / Metalink / FTP / DHT / 做种 / RPC 完整度 / Web UI 等）。当前实现状态以 [`../../README.md`](../../README.md) 里程碑与 [`../aria2-对比.md`](../aria2-对比.md) 为准。
 > 配套阅读：[`aria2-defects-and-pxfd-design.md`](aria2-defects-and-pxfd-design.md)（aria2 缺陷与设计分析）。
 > **运行形态**：`px build` 静态单二进制。并发（spawn/chan/actor）**仅编译轨**可用；`px run` 解释器无并发；`.pxe` 非主线（可选交付形态）。
 

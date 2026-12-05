@@ -2,9 +2,12 @@
 
 用 [PuXian（普贤）](https://px.dzty.club/) 编写的多协议/多源下载器，对标并现代化老牌工具 **aria2**：保留其"多连接分段 + 断点续传 + RPC 可控"的优点，补上其短板（现代 HTTP 协议、易用性），产物为**静态零依赖单二进制**。
 
-> 规划与分析见 [`docs/`](docs/)：
-> - [`docs/aria2-defects-and-pxfd-design.md`](docs/aria2-defects-and-pxfd-design.md) — aria2 缺陷与设计分析
-> - [`docs/mvp-spec.md`](docs/mvp-spec.md) — MVP 规格（CLI / 配置 / RPC / HLS-DASH 决策）
+> 文档见 [`docs/`](docs/)：
+> - [`docs/aria2-对比.md`](docs/aria2-对比.md) — 与 aria2 功能逐项对照（现行）
+> - [`docs/PuXian语言缺陷.md`](docs/PuXian语言缺陷.md) — PuXian 语言 / 运行时缺陷实录
+> - [`docs/git-push-troubleshooting.md`](docs/git-push-troubleshooting.md) — Git 推送排障记录
+> - [`docs/STATUS.md`](docs/STATUS.md) — 当前状态快照 / 交接
+> - 历史存档（早期设计，已过时）：[`docs/archive/`](docs/archive/)
 
 ## 状态
 
@@ -81,7 +84,7 @@ src/            # 15 个按功能拆分的模块（入口 main.px；构建 `px b
   hls.px dash.px metalink.px ftp.px            # 各协议下载
   bt_core.px dht.px bt_transport.px bt_sched.px seed.px dhtnode.px  # BT/DHT/做种/DHT节点
   webui.px      # 内置 Web UI（base64 内嵌）
-docs/           # 分析 / MVP 规格 / aria2 对比 / PuXian 缺陷
+docs/           # 现行文档（aria2 对照 / PuXian 缺陷 / 排障 / 状态）+ archive/ 历史存档
 ```
 
 ## 许可
