@@ -1,0 +1,330 @@
+# httpx.px —— 可代理的 HTTP/1.1 请求（带响应头）+ 带缓冲的行/体读取
+#
+# 为什么要单独一层（2026-12-05 修复）：
+#   1) 旧 pfd_tls_readline 每次 tls_recv(tid, 1) 逐字节读 —— 每条响应头都要几十次
+#      TLS 记录解析，慢；更要命的是超时/出错时它把「半行」当完整行返回，上层
+#      解析状态行得到空串 ⇒ status=0 ⇒ “HTTP 0”，表现为 HLS 跑几段就随机断。
+#      本层把「行读」改成带缓冲：一次 recv 取 8 KiB，再从缓冲里切行。
+#   2) 旧代码里 pfd_probe / pfd_http_get2(https) / pfd_http_stream_range 三处
+#      各自直连（http_request / tcp_connect），代理配了也走不到。本层统一用
+#      pfd_proxy_connect_ex（purpose 决定代理还是直连），一处改全链生效。
+#   3) 体累积用 list + 成对归并，避免 bytes 反复 concat 的平方级拷贝。
+#
+# 约定：tid >= 0 表示该连接已升级为 TLS（tls_upgrade 成功）；否则为明文 fd。
+
+var PFD_IO_BUF = {}
+
+def pfd_io_key(fd, tid):
+    if tid >= 0:
+        return "t" + str(tid)
+    return "f" + str(fd)
+
+def pfd_io_reset(fd, tid):
+    var k = pfd_io_key(fd, tid)
+    if PFD_IO_BUF.has(k):
+        PFD_IO_BUF.remove(k)
+
+def pfd_io_buf_get(fd, tid):
+    var k = pfd_io_key(fd, tid)
+    if PFD_IO_BUF.has(k):
+        return bytes(PFD_IO_BUF[k])
+    return bytes("")
+
+def pfd_io_buf_set(fd, tid, b):
+    PFD_IO_BUF.set(pfd_io_key(fd, tid), b)
+
+# 从连接读一块追加到缓冲。
+#   返回 >0 = 本次追加的字节数；0 = EOF / 出错（不可重试）；-1 = 读超时（可重试）
+def pfd_io_fill(fd, tid, want):
+    var cur = pfd_io_buf_get(fd, tid)
+    var d = bytes("")
+    if tid >= 0:
+        var r = tls_recv(tid, want)
+        if type(r) != "dict":
+            return 0
+        if r.has("eof") and r["eof"]:
+            return 0
+        if not (r.has("ok") and r["ok"]):
+            if r.has("timeout") and r["timeout"]:
+                return -1
+            return 0
+        d = bytes(r["data"])
+    else:
+        var r2 = tcp_recv_ex(fd, want)
+        if type(r2) != "dict":
+            return 0
+        if not (r2.has("ok") and r2["ok"]):
+            if r2.has("timeout") and r2["timeout"]:
+                return -1
+            return 0
+        d = bytes(r2["data"])
+    var n = bytes_len(d)
+    if n <= 0:
+        return 0
+    pfd_io_buf_set(fd, tid, bytes_concat(cur, d))
+    return n
+
+# 读一行（去掉行尾 \r\n）。EOF / 超时时返回已读到的部分（空串 = 没读到）
+def pfd_io_readline(fd, tid):
+    var tos = 0
+    while true:
+        var buf = pfd_io_buf_get(fd, tid)
+        var bl = bytes_len(buf)
+        var i = 0
+        while i < bl:
+            if bytes_get(buf, i) == 10:
+                var line = bytes_slice(buf, 0, i)
+                pfd_io_buf_set(fd, tid, bytes_slice(buf, i + 1, bl))
+                # 必须去掉行尾 \r —— 否则空行 "\r\n" 会返回 "\r"，
+                # 调用方判 `line == ""` 不成立 ⇒ 响应头永远收不完 ⇒ 把响应体
+                # 当响应头继续读，最后卡在等下一行（keep-alive 不回 FIN）上。
+                var ls = bytes_to_str(line)
+                var ln = len(ls)
+                if ln > 0:
+                    if ls[ln - 1] == "\r":
+                        ls = ls[0:ln - 1]
+                return ls
+            i += 1
+        var f = pfd_io_fill(fd, tid, 16384)
+        if f == 0:
+            pfd_io_buf_set(fd, tid, bytes(""))
+            var tail = bytes_to_str(buf)
+            var tl = len(tail)
+            if tl > 0:
+                if tail[tl - 1] == "\r":
+                    tail = tail[0:tl - 1]
+            return tail
+        if f < 0:
+            tos += 1
+            if tos >= 6:
+                pfd_io_buf_set(fd, tid, bytes(""))
+                return ""
+
+# 精确读 n 字节（不足 = EOF/超时，返回已读部分）
+def pfd_io_readn(fd, tid, n):
+    if n <= 0:
+        return bytes("")
+    var tos = 0
+    while true:
+        var buf = pfd_io_buf_get(fd, tid)
+        var bl = bytes_len(buf)
+        if bl >= n:
+            var out = bytes_slice(buf, 0, n)
+            pfd_io_buf_set(fd, tid, bytes_slice(buf, n, bl))
+            return out
+        var f = pfd_io_fill(fd, tid, 16384)
+        if f == 0:
+            pfd_io_buf_set(fd, tid, bytes(""))
+            return buf
+        if f < 0:
+            tos += 1
+            if tos >= 6:
+                pfd_io_buf_set(fd, tid, bytes(""))
+                return buf
+
+# 读到 EOF
+def pfd_io_readall(fd, tid):
+    var parts = []
+    var b0 = pfd_io_buf_get(fd, tid)
+    pfd_io_buf_set(fd, tid, bytes(""))
+    if bytes_len(b0) > 0:
+        parts.append(b0)
+    var tos = 0
+    while true:
+        var f = pfd_io_fill(fd, tid, 16384)
+        if f == 0:
+            break
+        if f < 0:
+            tos += 1
+            if tos >= 6:
+                break
+            continue
+        parts.append(pfd_io_buf_get(fd, tid))
+        pfd_io_buf_set(fd, tid, bytes(""))
+    return pfd_bytes_cat(parts)
+
+# 成对归并拼接（避免 a = a + b 的平方级拷贝）
+def pfd_bytes_cat(parts):
+    var cur = parts
+    if len(cur) == 0:
+        return bytes("")
+    while len(cur) > 1:
+        var nx = []
+        var i = 0
+        while i < len(cur):
+            if i + 1 < len(cur):
+                nx.append(bytes_concat(bytes(cur[i]), bytes(cur[i + 1])))
+            else:
+                nx.append(cur[i])
+            i += 2
+        cur = nx
+    return bytes(cur[0])
+
+# 读 chunked 体
+def pfd_io_readchunked(fd, tid):
+    var parts = []
+    while true:
+        var szline = pfd_io_readline(fd, tid)
+        var sz = pfd_hexsize(szline)
+        if sz <= 0:
+            while true:
+                var tr = pfd_io_readline(fd, tid)
+                if tr == "":
+                    break
+            break
+        var ch = pfd_io_readn(fd, tid, sz)
+        if bytes_len(ch) > 0:
+            parts.append(ch)
+        pfd_io_readline(fd, tid)
+    return pfd_bytes_cat(parts)
+
+# 发一次 HTTP/1.1 请求并解析响应。
+#   返回 {ok, status, headers(小写名 -> 值), body(bytes, 未解压), via_proxy, err}
+#   purpose: "info" | "data"，与 pfd_proxy_should_use 同一套语义
+#   extra_hdrs: 覆盖/追加的请求头（如 {"Range": "bytes=0-0"}），键不分大小写
+#   max_body: <0 读完整响应体；>=0 最多读这么多字节（0 = 只要响应头，
+#             探活场景必须用 0 —— 有的服务器忽略 Range 直接吐全量，不设上限会把
+#             整个文件读进内存）
+def pfd_http_ex(url, method, extra_hdrs, purpose, tmo, max_body):
+    var u = pfd_http_url_parts(url)
+    var host = str(u["host"])
+    var port = int(u["port"])
+    var https = (str(u["scheme"]) == "https")
+    var use_proxy = pfd_proxy_should_use(host, purpose)
+    var res = {"ok": false, "status": 0, "headers": {}, "body": bytes(""), "via_proxy": use_proxy, "err": ""}
+    var fd = -1
+    if use_proxy:
+        fd = pfd_proxy_connect_ex(host, port, tmo)
+        if fd < 0:
+            res.set("err", "connect proxy")
+            return res
+    else:
+        var o = {}
+        o.set("timeout_ms", tmo)
+        o.set("nodelay", true)
+        var cd = tcp_connect_ex(host, port, o)
+        if type(cd) != "dict" or not cd.has("ok") or not cd["ok"]:
+            res.set("err", "connect tcp")
+            return res
+        fd = int(cd["fd"])
+    var tid = -1
+    if https:
+        var to = {}
+        to.set("servername", host)
+        to.set("verify", false)
+        to.set("read_timeout_ms", tmo)
+        var tr = tls_upgrade(fd, to)
+        if type(tr) != "dict" or not tr.has("ok") or not tr["ok"]:
+            # 升级失败时 fd 仍归调用方（tls_upgrade 的所有权约定）
+            tcp_close(fd)
+            res.set("err", "tls handshake")
+            return res
+        tid = int(tr["id"])
+    # ---- 拼请求头：PFD_HDRS 打底，extra_hdrs 覆盖（键统一小写比较）----
+    var allh = {}
+    for k in PFD_HDRS.keys():
+        allh.set(to_lower(str(k)), str(PFD_HDRS[k]))
+    for k2 in extra_hdrs.keys():
+        allh.set(to_lower(str(k2)), str(extra_hdrs[k2]))
+    var req = method + " " + str(u["path"]) + " HTTP/1.1\r\n"
+    req = req + "Host: " + host + "\r\n"
+    req = req + "Connection: close\r\n"
+    var ctl = {}
+    ctl.set("host", true)
+    ctl.set("connection", true)
+    if not allh.has("accept-encoding"):
+        req = req + "Accept-Encoding: identity\r\n"
+    ctl.set("accept-encoding", true)
+    for hk in allh.keys():
+        if not ctl.has(str(hk)):
+            req = req + str(hk) + ": " + str(allh[hk]) + "\r\n"
+    req = req + "\r\n"
+    var sok = true
+    if tid >= 0:
+        var sr = tls_send(tid, req)
+        if type(sr) == "dict" and sr.has("ok") and not sr["ok"]:
+            sok = false
+    else:
+        var sr2 = tcp_send_ex(fd, bytes(req))
+        if type(sr2) == "dict" and sr2.has("ok") and not sr2["ok"]:
+            sok = false
+    if not sok:
+        pfd_io_reset(fd, tid)
+        if tid >= 0:
+            tls_close(tid)
+        else:
+            tcp_close(fd)
+        res.set("err", "send")
+        return res
+    # ---- 状态行 ----
+    var statusline = pfd_io_readline(fd, tid)
+    var code = 0
+    var sp1 = pfd_find(statusline, " ")
+    if sp1 >= 0:
+        var rr = statusline[sp1 + 1:len(statusline)]
+        var sp2 = pfd_find(rr, " ")
+        var cs = rr
+        if sp2 >= 0:
+            cs = rr[0:sp2]
+        code = int(pfd_trim(cs))
+    if code <= 0:
+        pfd_io_reset(fd, tid)
+        if tid >= 0:
+            tls_close(tid)
+        else:
+            tcp_close(fd)
+        res.set("err", "bad status line")
+        return res
+    # ---- 响应头 ----
+    var hdrs = {}
+    var hcnt = 0
+    while true:
+        var line = pfd_io_readline(fd, tid)
+        if line == "":
+            break
+        hcnt += 1
+        if hcnt > 200:
+            break
+        var cp = pfd_find(line, ":")
+        if cp > 0:
+            var nm = to_lower(pfd_trim(line[0:cp]))
+            var vl = pfd_trim(line[cp + 1:len(line)])
+            hdrs.set(nm, vl)
+    # ---- 体 ----
+    var body = bytes("")
+    if max_body != 0:
+        var chunked = false
+        if hdrs.has("transfer-encoding"):
+            if pfd_find(to_lower(str(hdrs["transfer-encoding"])), "chunked") >= 0:
+                chunked = true
+        if chunked:
+            body = pfd_io_readchunked(fd, tid)
+        elif hdrs.has("content-length"):
+            var bl0 = int(str(hdrs["content-length"]))
+            if max_body > 0 and bl0 > max_body:
+                bl0 = max_body
+            body = pfd_io_readn(fd, tid, bl0)
+        else:
+            if max_body > 0:
+                body = pfd_io_readn(fd, tid, max_body)
+            else:
+                body = pfd_io_readall(fd, tid)
+    pfd_io_reset(fd, tid)
+    if tid >= 0:
+        tls_close(tid)
+    else:
+        tcp_close(fd)
+    # 整段模式（max_body < 0）下若服务器声明了 Content-Length 而实收不足，
+    # 说明链路中途断了 —— 必须报失败，否则上层会把半截文件当成功保存。
+    if max_body < 0:
+        if hdrs.has("content-length"):
+            var clfull = int(str(hdrs["content-length"]))
+            var blen = bytes_len(body)
+            if blen < clfull:
+                res.set("err", "short body " + str(blen) + "/" + str(clfull))
+                return res
+    res.set("ok", true)
+    res.set("status", code)
+    res.set("headers", hdrs)
+    res.set("body", body)
+    return res

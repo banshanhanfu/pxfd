@@ -1,6 +1,7 @@
 import "globals.px"
 import "core.px"
 import "proxy.px"
+import "httpx.px"
 import "rpc.px"
 import "hls.px"
 import "dash.px"

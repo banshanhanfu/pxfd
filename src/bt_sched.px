@@ -140,7 +140,6 @@ def pfd_bt_claim(ctx, wid, have):
     var pc = ctx["pc"]
     var got = ctx["got"]
     var block = 16384
-    var needset = pfd_bt_sel_pieces(t, plen, npieces)
     var steal = int(ctx["steal"])
     var np = int(ctx["np"])
     var best = -1
@@ -589,6 +588,11 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     var plen = int(t["piece_length"])
     var length = int(t["length"])
     var npieces = (length + plen - 1) // plen
+    # 选片集合（PFD_BT_SELECT 非空且多文件时只下指定文件；否则全选）。
+    # 旧版把这行错放在 pfd_bt_claim() 里（那里 t/plen/npieces 都不在作用域），
+    # 而真正使用它的这里反而没有定义 ⇒ 运行时 R1001「未定义变量: needset」，
+    # BT 一进入下载就崩。现按语义归位到本函数。
+    var needset = pfd_bt_sel_pieces(t, plen, npieces)
     var block = 16384
     var ihhex = bytes_to_hex(t["info_hash"])
     var tmpdir = pfd_join(dir, ".pxfd-bt-" + ihhex)

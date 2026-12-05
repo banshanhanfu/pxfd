@@ -397,144 +397,19 @@ def pfd_http_fetch(url, purpose):
     return {"ok": true, "status": hrst, "body": hrbd}
 
 
-# TLS 版按行读（用于 HTTPS-over-CONNECT 的响应头/分块）
-def pfd_tls_readline(tid):
-    var b = ""
-    while true:
-        var r = tls_recv(tid, 1)
-        if type(r) != "dict":
-            return b
-        if r.has("eof") and r["eof"]:
-            return b
-        if not (r.has("ok") and r["ok"]):
-            return b
-        var db = bytes(r["data"])
-        if bytes_len(db) == 0:
-            return b
-        var ch = bytes_to_str(db)
-        if ch == "\n":
-            return b
-        if ch != "\r":
-            b = b + ch
-
-# HTTPS 经代理 CONNECT 隧道 + tls_upgrade 后发 GET（镜像 pfd_http_get2 的解析逻辑）
+# HTTPS 经代理 CONNECT 隧道 + TLS 发 GET（薄封装：真正的收发/解析都在 httpx.px）。
+# 旧实现自带一份逐字节 tls_recv(tid,1) 的行读，超时会把半行当完整行返回 ⇒ 状态行
+# 读空 ⇒ 表现为 HLS 跑几段就随机断（HTTP 0）。现统一走 pfd_http_ex（带缓冲的行读 +
+# 体读取 + chunked），并把 PFD_HDRS（Cookie/Referer/UA 等）一并带上。
 def pfd_http_get2_tls(url, purpose):
-    var u = pfd_http_url_parts(url)
-    var host = str(u["host"])
-    var port = int(u["port"])
-    var fd = pfd_proxy_open(host, port)
-    if fd < 0:
+    var tmo = 30000
+    if PFD_OPTS.has("timeout_ms"):
+        tmo = int(PFD_OPTS["timeout_ms"])
+    var rr = pfd_http_ex(url, "GET", {}, purpose, tmo, -1)
+    if not rr["ok"]:
         return {"ok": false, "status": 0, "body": bytes("")}
-    var to = {}
-    to.set("servername", host)
-    to.set("verify", false)
-    to.set("read_timeout_ms", 30000)
-    var tr0 = tls_upgrade(fd, to)
-    if type(tr0) != "dict":
-        tcp_close(fd)
-        return {"ok": false, "status": 0, "body": bytes("")}
-    if not tr0.has("ok"):
-        tcp_close(fd)
-        return {"ok": false, "status": 0, "body": bytes("")}
-    if not tr0["ok"]:
-        tcp_close(fd)
-        return {"ok": false, "status": 0, "body": bytes("")}
-    var tid = int(tr0["id"])
-    var req = "GET " + str(u["path"]) + " HTTP/1.1\r\n"
-    req = req + "Host: " + host + "\r\n"
-    req = req + "Connection: close\r\n"
-    req = req + "Accept-Encoding: gzip, deflate\r\n\r\n"
-    var sres = tls_send(tid, req)
-    if type(sres) == "dict" and sres.has("ok") and not sres["ok"]:
-        tls_close(tid)
-        return {"ok": false, "status": 0, "body": bytes("")}
-    var statusline = pfd_tls_readline(tid)
-    var code = 0
-    var sp1 = pfd_find(statusline, " ")
-    if sp1 >= 0:
-        var rr = statusline[sp1 + 1:len(statusline)]
-        var sp2 = pfd_find(rr, " ")
-        var cs = rr
-        if sp2 >= 0:
-            cs = rr[0:sp2]
-        code = int(cs)
     var ce = ""
-    var clen = -1
-    var chunked = false
-    while true:
-        var line = pfd_tls_readline(tid)
-        if line == "":
-            break
-        var ll = to_lower(line)
-        if starts_with(ll, "content-encoding:"):
-            ce = pfd_trim(line[17:len(line)])
-        elif starts_with(ll, "content-length:"):
-            clen = int(pfd_trim(line[15:len(line)]))
-        elif pfd_find(ll, "transfer-encoding:") >= 0 and pfd_find(ll, "chunked") >= 0:
-            chunked = true
-    var body = bytes("")
-    if chunked:
-        var cdone = false
-        while not cdone:
-            var szline = pfd_tls_readline(tid)
-            var sz = pfd_hexsize(szline)
-            if sz == 0:
-                while true:
-                    var trl = pfd_tls_readline(tid)
-                    if trl == "":
-                        break
-                cdone = true
-            else:
-                var rem = sz
-                while rem > 0:
-                    var rl = 65536
-                    if rem < rl:
-                        rl = rem
-                    var cr = tls_recv(tid, rl)
-                    if type(cr) != "dict":
-                        cdone = true
-                        break
-                    if not (cr.has("ok") and cr["ok"]):
-                        cdone = true
-                        break
-                    var cdb = bytes(cr["data"])
-                    if bytes_len(cdb) == 0:
-                        cdone = true
-                        break
-                    body = bytes_concat(body, cdb)
-                    rem = rem - bytes_len(cdb)
-                if cdone:
-                    break
-                pfd_tls_readline(tid)
-    else:
-        if clen < 0:
-            while true:
-                var cr2 = tls_recv(tid, 65536)
-                if type(cr2) != "dict":
-                    break
-                if cr2.has("eof") and cr2["eof"]:
-                    break
-                if not (cr2.has("ok") and cr2["ok"]):
-                    break
-                var cdb2 = bytes(cr2["data"])
-                if bytes_len(cdb2) == 0:
-                    break
-                body = bytes_concat(body, cdb2)
-        else:
-            while bytes_len(body) < clen:
-                var need2 = clen - bytes_len(body)
-                var rl2 = 65536
-                if need2 < rl2:
-                    rl2 = need2
-                var cr3 = tls_recv(tid, rl2)
-                if type(cr3) != "dict":
-                    break
-                if not (cr3.has("ok") and cr3["ok"]):
-                    break
-                var cdb3 = bytes(cr3["data"])
-                if bytes_len(cdb3) == 0:
-                    break
-                body = bytes_concat(body, cdb3)
-    tls_close(tid)
-    var dec = pfd_http_decompress(body, ce)
-    return {"ok": true, "status": code, "body": dec}
+    if rr["headers"].has("content-encoding"):
+        ce = str(rr["headers"]["content-encoding"])
+    var dec = pfd_http_decompress(bytes(rr["body"]), ce)
+    return {"ok": true, "status": int(rr["status"]), "body": dec}

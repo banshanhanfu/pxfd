@@ -170,6 +170,9 @@ def pfd_cmd_bt(torrent_path, out, dir):
         exit(1)
     var b = read_bytes(torrent_path)
     var t = pfd_bt_torrent(b)
+    if t == null:
+        print("error: .torrent 无法解析（bencode 不完整或非 torrent）")
+        exit(1)
     var hdr = "torrent name=" + str(t["name"]) + " length=" + str(t["length"])
     print(hdr + " piece_len=" + str(t["piece_length"]))
     print("info_hash=" + str(bytes_to_hex(t["info_hash"])))

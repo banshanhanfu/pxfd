@@ -1,32 +1,77 @@
+# bencode 解码。越界 / 格式不完整一律返回 [null, -1]（第二元素 < 0 表示失败），
+# 不再抛 R1003。
+#   （2026-12-05 修复：旧版四个 `while bytes_get(b, x) != N` 没有上界，
+#   遇到被截断/被劫持的 bencode 会一路读到末尾并越界 —— 实测 bt 下载路径
+#   在 pfd_bt_dec 行 28 直接以「索引越界: 282 (len=282)」打死整个进程。
+#   调用方按 type(d) 过滤，返回 null 是安全语义。）
 def pfd_bt_dec(b, pos):
+    var blen = bytes_len(b)
+    if pos < 0:
+        return [null, -1]
+    if pos >= blen:
+        return [null, -1]
     var c = bytes_get(b, pos)
     if c == 105:
         var e = pos + 1
-        while bytes_get(b, e) != 101:
+        while e < blen:
+            if bytes_get(b, e) == 101:
+                break
             e += 1
+        if e >= blen:
+            return [null, -1]
         return [int(bytes_to_str(bytes_slice(b, pos + 1, e))), e + 1]
     if c == 108:
         var arr = []
         var p = pos + 1
-        while bytes_get(b, p) != 101:
+        while p < blen:
+            if bytes_get(b, p) == 101:
+                break
             var r = pfd_bt_dec(b, p)
+            if int(r[1]) < 0:
+                return [null, -1]
+            var rp = int(r[1])
+            if rp <= p:
+                return [null, -1]
             arr.append(r[0])
-            p = r[1]
+            p = rp
+        if p >= blen:
+            return [null, -1]
         return [arr, p + 1]
     if c == 100:
         var dct = {}
-        var p = pos + 1
-        while bytes_get(b, p) != 101:
-            var kr = pfd_bt_dec(b, p)
-            var key = bytes_to_str(kr[0])
-            var vr = pfd_bt_dec(b, kr[1])
-            dct.set(key, vr[0])
-            p = vr[1]
-        return [dct, p + 1]
+        var p2 = pos + 1
+        while p2 < blen:
+            if bytes_get(b, p2) == 101:
+                break
+            var kr = pfd_bt_dec(b, p2)
+            if int(kr[1]) < 0:
+                return [null, -1]
+            var kp = int(kr[1])
+            if kp <= p2:
+                return [null, -1]
+            var vr = pfd_bt_dec(b, kp)
+            if int(vr[1]) < 0:
+                return [null, -1]
+            var vp = int(vr[1])
+            if vp <= kp:
+                return [null, -1]
+            dct.set(bytes_to_str(kr[0]), vr[0])
+            p2 = vp
+        if p2 >= blen:
+            return [null, -1]
+        return [dct, p2 + 1]
     var e2 = pos
-    while bytes_get(b, e2) != 58:
+    while e2 < blen:
+        if bytes_get(b, e2) == 58:
+            break
         e2 += 1
+    if e2 >= blen:
+        return [null, -1]
     var ln = int(bytes_to_str(bytes_slice(b, pos, e2)))
+    if ln < 0:
+        return [null, -1]
+    if e2 + 1 + ln > blen:
+        return [null, -1]
     return [bytes_slice(b, e2 + 1, e2 + 1 + ln), e2 + 1 + ln]
 
 def pfd_bt_enc(v):
@@ -107,8 +152,17 @@ def pfd_bt_from_info(info, ih, ann):
     return out
 
 def pfd_bt_torrent(b):
-    var d = pfd_bt_dec(b, 0)[0]
+    var pr0 = pfd_bt_dec(b, 0)
+    if int(pr0[1]) < 0:
+        return null
+    var d = pr0[0]
+    if type(d) != "dict":
+        return null
+    if not d.has("info"):
+        return null
     var info = d["info"]
+    if type(info) != "dict":
+        return null
     var ih = pfd_hex_to_bytes(sha1(pfd_bt_enc(info)))
     var ann = ""
     if d.has("announce"):

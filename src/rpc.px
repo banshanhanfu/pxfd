@@ -326,6 +326,9 @@ def pfd_add_torrent(b64, opts):
         dir = str(opts["dir"])
     var tb = bytes(base64_decode(str(b64)))
     var t = pfd_bt_torrent(tb)
+    if t == null:
+        print("error: torrent 无法解析（bencode）")
+        return ""
     var gid = pfd_gid()
     var job = {"gid": gid, "status": "active", "totalLength": 0, "completedLength": 0,
         "downloadSpeed": 0, "errorCode": 0, "dir": dir, "_path": "", "_conns": 1,

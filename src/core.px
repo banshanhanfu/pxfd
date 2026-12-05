@@ -178,6 +178,32 @@ def pfd_load_netscape_cookies(path):
 
 def pfd_probe(url):
     var out = {"ok": false, "ranges": false, "size": -1, "status": 0, "etag": ""}
+    # 配了代理且该 URL 应走代理 → 走可代理的带响应头请求（http/https 都支持）。
+    # 旧版无条件 http_request，代理配了也到不了 ⇒ get 的第一次探活就卡死（实测 30s 静默）。
+    var u0 = pfd_http_url_parts(url)
+    if pfd_proxy_should_use(str(u0["host"]), "info"):
+        var tmo0 = 30000
+        if PFD_OPTS.has("timeout_ms"):
+            tmo0 = int(PFD_OPTS["timeout_ms"])
+        var rx = pfd_http_ex(url, "GET", {"Range": "bytes=0-0"}, "info", tmo0, 0)
+        if not rx["ok"]:
+            return out
+        var st0 = int(rx["status"])
+        out["status"] = st0
+        var hs = rx["headers"]
+        if st0 == 206:
+            out["ok"] = true
+            out["ranges"] = true
+            out["size"] = pfd_cr_total(pfd_header_get(hs, "Content-Range"))
+            out["etag"] = pfd_header_get(hs, "ETag")
+        elif st0 == 200:
+            out["ok"] = true
+            out["ranges"] = false
+            var cl0 = pfd_header_get(hs, "Content-Length")
+            if cl0 != "":
+                out["size"] = int(cl0)
+            out["etag"] = pfd_header_get(hs, "ETag")
+        return out
     var r = http_request(url, "GET", null, pfd_merge_hdr({"Range": "bytes=0-0"}), PFD_OPTS)
     var st = int(r["status"])
     out["status"] = st
@@ -396,6 +422,20 @@ def pfd_http_decompress(body, ce):
 def pfd_http_get2(url, purpose):
     var u = pfd_http_url_parts(url)
     if str(u["scheme"]) != "http":
+        # https：原实现直接 http_request（内置客户端不认识代理）⇒ 配了代理也直连。
+        # 需要代理时改走 CONNECT + TLS 的自研路径；不需要时保持原样（零回归）。
+        if pfd_proxy_should_use(str(u["host"]), purpose):
+            var tmo1 = 30000
+            if PFD_OPTS.has("timeout_ms"):
+                tmo1 = int(PFD_OPTS["timeout_ms"])
+            var rx1 = pfd_http_ex(url, "GET", {}, purpose, tmo1, -1)
+            if not rx1["ok"]:
+                return {"ok": false, "status": 0, "body": bytes("")}
+            var ce1 = ""
+            if rx1["headers"].has("content-encoding"):
+                ce1 = str(rx1["headers"]["content-encoding"])
+            var dec1 = pfd_http_decompress(bytes(rx1["body"]), ce1)
+            return {"ok": true, "status": int(rx1["status"]), "body": dec1}
         var rr0 = http_request(url, "GET", null, PFD_HDRS, PFD_OPTS)
         return {"ok": true, "status": int(rr0["status"]), "body": bytes(rr0["body"])}
     var host = str(u["host"])
@@ -524,41 +564,47 @@ def pfd_http_get2(url, purpose):
     var dec = pfd_http_decompress(body, ce)
     return {"ok": true, "status": code, "body": dec}
 
+# 分段/流式 Range 下载（HLS 分片、DASH 分段、HTTP 多连接分块都走这里）。
+# 2026-12-05 修复：
+#   · 旧实现只认 PFD_PROXY（--proxy）且只做「明文 HTTP 正向代理」，https 一律
+#     unsupported、socks5 完全不支持 ⇒ 配了 --all-proxy 分段仍然直连。
+#   · 现统一走 pfd_proxy_should_use / pfd_proxy_connect_ex：http 明文、https
+#     （CONNECT + tls_upgrade）都支持；直连失败且配了代理时回退代理。
+#   · 行/体读取走 httpx.px 的带缓冲实现；落盘按 1 MiB 分块
+#     write_at(path, off, bytes_to_str(chunk))，既二进制安全又内存有界。
 def pfd_http_stream_range(url, start, end, path, tomillis):
     var u = pfd_http_url_parts(url)
-    if str(u["scheme"]) != "http":
+    var https = (str(u["scheme"]) == "https")
+    var host = str(u["host"])
+    var port = int(u["port"])
+    var use_proxy = pfd_proxy_should_use(host, "data")
+    var fd = -1
+    if use_proxy:
+        fd = pfd_proxy_connect_ex(host, port, tomillis)
+    else:
+        var o = {}
+        o.set("timeout_ms", tomillis)
+        o.set("nodelay", true)
+        var cd = tcp_connect_ex(host, port, o)
+        if type(cd) == "dict" and cd.has("ok") and cd["ok"]:
+            fd = int(cd["fd"])
+        elif PFD_PROXY_ALL != "":
+            fd = pfd_proxy_connect_ex(host, port, tomillis)
+    if fd < 0:
         return {"ok": false, "unsupported": true, "code": 0, "n": 0}
-    var phost = ""
-    var pport = 0
-    var use_proxy = false
-    if PFD_PROXY != "":
-        var pu = str(PFD_PROXY)
-        if starts_with(pu, "http://"):
-            pu = pu[7:len(pu)]
-        var pc = pfd_find(pu, ":")
-        if pc > 0:
-            phost = pu[0:pc]
-            pport = int(pu[pc + 1:len(pu)])
-        else:
-            phost = pu
-            pport = 8080
-        if phost != "":
-            use_proxy = true
-    var chost = str(u["host"])
-    var cport = int(u["port"])
-    if use_proxy:
-        chost = phost
-        cport = pport
-    var fd = tcp_connect(chost, cport)
-    pfd_tcp_set_timeout(fd, tomillis)
-    var target = str(u["path"])
-    if use_proxy:
-        target = "http://" + str(u["host"])
-        if int(u["port"]) != 80:
-            target = target + ":" + str(u["port"])
-        target = target + str(u["path"])
-    var req = "GET " + target + " HTTP/1.1\r\n"
-    req = req + "Host: " + str(u["host"]) + "\r\n"
+    var tid = -1
+    if https:
+        var to = {}
+        to.set("servername", host)
+        to.set("verify", false)
+        to.set("read_timeout_ms", tomillis)
+        var tr = tls_upgrade(fd, to)
+        if type(tr) != "dict" or not tr.has("ok") or not tr["ok"]:
+            tcp_close(fd)
+            return {"ok": false, "unsupported": true, "code": 0, "n": 0}
+        tid = int(tr["id"])
+    var req = "GET " + str(u["path"]) + " HTTP/1.1\r\n"
+    req = req + "Host: " + host + "\r\n"
     req = req + "Range: bytes=" + str(start) + "-" + str(end) + "\r\n"
     req = req + "Connection: close\r\n"
     req = req + "Accept-Encoding: identity\r\n"
@@ -567,115 +613,131 @@ def pfd_http_stream_range(url, start, end, path, tomillis):
         if kl != "host" and kl != "range" and kl != "connection" and kl != "accept-encoding":
             req = req + str(k) + ": " + str(PFD_HDRS[k]) + "\r\n"
     req = req + "\r\n"
-    tcp_send(fd, req)
-    var header = ""
-    while true:
-        var ch = tcp_recv(fd, 1)
-        if len(ch) == 0:
+    var sok = true
+    if tid >= 0:
+        var sr1 = tls_send(tid, req)
+        if type(sr1) == "dict" and sr1.has("ok") and not sr1["ok"]:
+            sok = false
+    else:
+        var sr2 = tcp_send_ex(fd, bytes(req))
+        if type(sr2) == "dict" and sr2.has("ok") and not sr2["ok"]:
+            sok = false
+    if not sok:
+        pfd_io_reset(fd, tid)
+        if tid >= 0:
+            tls_close(tid)
+        else:
             tcp_close(fd)
-            return {"ok": false, "unsupported": false, "code": 0, "n": 0}
-        header = header + ch
-        var hn = len(header)
-        if hn >= 4 and header[hn - 4:hn] == "\r\n\r\n":
-            break
-    pfd_apply_setcookie(header)
-    var sp1 = pfd_find(header, " ")
+        return {"ok": false, "unsupported": false, "code": 0, "n": 0}
+    var statusline = pfd_io_readline(fd, tid)
     var code = 0
+    var sp1 = pfd_find(statusline, " ")
     if sp1 >= 0:
-        var rr = header[sp1 + 1:len(header)]
+        var rr = statusline[sp1 + 1:len(statusline)]
         var sp2 = pfd_find(rr, " ")
         var cs = rr
         if sp2 >= 0:
             cs = rr[0:sp2]
-        code = int(cs)
-    if code < 200 or code > 299:
-        tcp_close(fd)
-        return {"ok": false, "unsupported": true, "code": code, "n": 0}
-    var hl = to_lower(header)
-    var is_chunked = false
-    if pfd_find(hl, "transfer-encoding:") >= 0 and pfd_find(hl, "chunked") >= 0:
-        is_chunked = true
-    var want = end - start + 1
-    var cur = start
-    var wrote = 0
-    if is_chunked:
-        while true:
-            var szline = pfd_http_readline(fd)
-            var sz = pfd_hexsize(szline)
-            if sz == 0:
-                while true:
-                    var tr = pfd_http_readline(fd)
-                    if pfd_trim(tr) == "":
-                        break
-                break
-            var rem = sz
-            while rem > 0:
-                var rl = 65536
-                if rem < rl:
-                    rl = rem
-                var cc = tcp_recv(fd, rl)
-                if len(cc) == 0:
-                    tcp_close(fd)
-                    return {"ok": false, "unsupported": false, "code": code, "n": wrote}
-                write_at(path, cur, cc)
-                var gl = bytes_len(bytes(cc))
-                cur = cur + gl
-                wrote = wrote + gl
-                rem = rem - gl
-            pfd_http_readline(fd)
-        tcp_close(fd)
-        if wrote != want:
-            return {"ok": false, "unsupported": false, "code": code, "n": wrote}
-        return {"ok": true, "unsupported": false, "code": code, "n": wrote}
-    if code != 206:
-        tcp_close(fd)
-        return {"ok": false, "unsupported": true, "code": code, "n": 0}
-    var cl = -1
-    var lines = split(header, "\r\n")
-    for ln in lines:
-        var ll = to_lower(ln)
-        if starts_with(ll, "content-length:"):
-            cl = int(pfd_trim(ln[15:len(ln)]))
-    if cl < 0:
-        cl = want
-    if cl > want:
-        cl = want
-    while wrote < cl:
-        var need = cl - wrote
-        var rl2 = 65536
-        if need < rl2:
-            rl2 = need
-        var cc2 = tcp_recv(fd, rl2)
-        if len(cc2) == 0:
+        code = int(pfd_trim(cs))
+    var header = statusline + "\r\n"
+    var hdrs = {}
+    var hcnt = 0
+    while true:
+        var line = pfd_io_readline(fd, tid)
+        if line == "":
             break
-        write_at(path, cur, cc2)
-        var g2 = bytes_len(bytes(cc2))
-        cur = cur + g2
-        wrote = wrote + g2
-    tcp_close(fd)
-    if wrote != want:
-        return {"ok": false, "unsupported": false, "code": code, "n": wrote}
-    return {"ok": true, "unsupported": false, "code": code, "n": wrote}
-
+        hcnt += 1
+        if hcnt > 200:
+            break
+        header = header + line + "\r\n"
+        var cp = pfd_find(line, ":")
+        if cp > 0:
+            hdrs.set(to_lower(pfd_trim(line[0:cp])), pfd_trim(line[cp + 1:len(line)]))
+    pfd_apply_setcookie(header)
+    if code < 200 or code > 299:
+        pfd_io_reset(fd, tid)
+        if tid >= 0:
+            tls_close(tid)
+        else:
+            tcp_close(fd)
+        return {"ok": false, "unsupported": true, "code": code, "n": 0}
+    var chunked = false
+    if hdrs.has("transfer-encoding"):
+        if pfd_find(to_lower(str(hdrs["transfer-encoding"])), "chunked") >= 0:
+            chunked = true
+    var want = end - start + 1
+    var total = 0
+    if chunked:
+        var cb = pfd_io_readchunked(fd, tid)
+        total = bytes_len(cb)
+        if total > 0:
+            write_at(path, start, bytes_to_str(cb))
+    else:
+        if code != 206:
+            pfd_io_reset(fd, tid)
+            if tid >= 0:
+                tls_close(tid)
+            else:
+                tcp_close(fd)
+            return {"ok": false, "unsupported": true, "code": code, "n": 0}
+        var cl = -1
+        if hdrs.has("content-length"):
+            cl = int(str(hdrs["content-length"]))
+        if cl < 0:
+            cl = want
+        if cl > want:
+            cl = want
+        while total < cl:
+            var need = cl - total
+            if need > 1048576:
+                need = 1048576
+            var blk = pfd_io_readn(fd, tid, need)
+            var bn = bytes_len(blk)
+            if bn == 0:
+                break
+            write_at(path, start + total, bytes_to_str(blk))
+            total = total + bn
+    pfd_io_reset(fd, tid)
+    if tid >= 0:
+        tls_close(tid)
+    else:
+        tcp_close(fd)
+    if total != want:
+        return {"ok": false, "unsupported": false, "code": code, "n": total}
+    return {"ok": true, "unsupported": false, "code": code, "n": total}
 def pfd_seg_worker(url, path, start, end, idx, state):
     var to = 30000
     if PFD_OPTS.has("timeout_ms"):
         to = int(PFD_OPTS["timeout_ms"])
     var sr = pfd_http_stream_range(url, start, end, path, to)
     if sr["unsupported"]:
+        # 分段客户端判定不支持（例如服务器忽略 Range 回 200）→ 整段取。
+        # 注意：这一步也必须走代理，旧实现固定 http_request（内置客户端不认识代理）
+        # ⇒ 配了 --all-proxy 时这里直连，境外站点会卡到超时。
         var hh = {"Range": "bytes=" + str(start) + "-" + str(end)}
-        var r = http_request(url, "GET", null, pfd_merge_hdr(hh), PFD_OPTS)
-        var st = int(r["status"])
+        var st = 0
+        var body = bytes("")
+        var uu = pfd_http_url_parts(url)
+        if pfd_proxy_should_use(str(uu["host"]), "data"):
+            var rx = pfd_http_ex(url, "GET", hh, "data", to, -1)
+            if not rx["ok"]:
+                state.set("s" + str(idx), "err:http 0")
+                return
+            st = int(rx["status"])
+            body = bytes(rx["body"])
+        else:
+            var r = http_request(url, "GET", null, pfd_merge_hdr(hh), PFD_OPTS)
+            st = int(r["status"])
+            body = bytes(r["body"])
         if st != 206 and st != 200:
             state.set("s" + str(idx), "err:http " + str(st))
             return
-        var body = r["body"]
         var want = end - start + 1
-        var got = bytes_len(bytes(body))
+        var got = bytes_len(body)
         if got != want:
             state.set("s" + str(idx), "err:len " + str(got) + "/" + str(want))
             return
-        write_at(path, start, body)
+        write_at(path, start, bytes_to_str(body))
         state.set("s" + str(idx), "ok")
         return
     if not sr["ok"]:
