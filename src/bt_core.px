@@ -235,6 +235,10 @@ def pfd_udp_tracker(url, ih, pid, leftp):
     if bytes_len(d1) < 16:
         udp_close(sock)
         return []
+    # connect 响应 action 必须为 0（4 字节大端全 0），否则视为错误/异常包
+    if bytes_get(d1, 0) != 0 or bytes_get(d1, 1) != 0 or bytes_get(d1, 2) != 0 or bytes_get(d1, 3) != 0:
+        udp_close(sock)
+        return []
     var connid = bytes_slice(d1, 8, 16)
     var aq = bytes_concat(connid, int_to_bytes(1, 4))
     aq = bytes_concat(aq, trans)
@@ -258,6 +262,108 @@ def pfd_udp_tracker(url, ih, pid, leftp):
     if r2 == null:
         return []
     var d2 = bytes(r2["data"])
+    # 校验 announce 响应 action==1（4 字节大端）。action==3 是 tracker 返回的错误响应，
+    # 直接丢弃，避免把错误字符串误当 peer 解析（真机实测：部分 tracker 对未知种子回 action=3）。
+    var act2 = -1
+    if bytes_len(d2) >= 8:
+        act2 = bytes_get(d2, 0) * 16777216 + bytes_get(d2, 1) * 65536 + bytes_get(d2, 2) * 256 + bytes_get(d2, 3)
+    if act2 != 1:
+        if act2 == 3:
+            print("error: udp tracker announce 错误响应 (action=3)")
+        return []
+    var peers = []
+    var off = 20
+    while off + 6 <= bytes_len(d2):
+        var a1 = str(bytes_get(d2, off)) + "." + str(bytes_get(d2, off + 1))
+        var a2 = "." + str(bytes_get(d2, off + 2)) + "." + str(bytes_get(d2, off + 3))
+        var po = bytes_get(d2, off + 4) * 256 + bytes_get(d2, off + 5)
+        peers.append({"ip": a1 + a2, "port": po})
+        off += 6
+    return peers
+
+# UDP tracker announce（BEP-15），用于做种 announce：可指定 port / event / left。
+# pfd_udp_tracker 把 port 写死 6881、event 写死 0，只够"抓 peer"；做种 announce 需要
+# 真实监听端口和 event=started(2)/completed(1)/stopped(3)，故单列本函数。
+# 返回 peer 列表（能拿到 announce 响应即证明确实进入了 announce 且被 tracker 接受）。
+def pfd_udp_tracker_announce(url, ih, pid, port, left, event):
+    var u = str(url)
+    var rest = u
+    if starts_with(u, "udp://"):
+        rest = u[6:len(u)]
+    var slash = pfd_find(rest, "/")
+    var host = rest
+    if slash >= 0:
+        host = rest[0:slash]
+    var p = 80
+    var c = pfd_find(host, ":")
+    if c > 0:
+        p = int(host[c + 1:len(host)])
+        host = host[0:c]
+    var sock = udp_open()
+    var trans = int_to_bytes(random_int(60000), 4)
+    var cq = bytes_concat(int_to_bytes(4497486125440, 8), int_to_bytes(0, 4))
+    cq = bytes_concat(cq, trans)
+    var s1 = true
+    try:
+        udp_send(sock, host, p, cq)
+    catch e1:
+        s1 = false
+    if not s1:
+        udp_close(sock)
+        return []
+    if len(fd_wait(sock, 2500)) == 0:
+        udp_close(sock)
+        return []
+    var r1 = udp_recv(sock, 1500)
+    if r1 == null:
+        udp_close(sock)
+        return []
+    var d1 = bytes(r1["data"])
+    if bytes_len(d1) < 16:
+        udp_close(sock)
+        return []
+    # 校验 connect 响应 action==0（4 字节大端全 0）；非 0 视为错误/异常包，放弃
+    if bytes_get(d1, 0) != 0 or bytes_get(d1, 1) != 0 or bytes_get(d1, 2) != 0 or bytes_get(d1, 3) != 0:
+        udp_close(sock)
+        return []
+    var connid = bytes_slice(d1, 8, 16)
+    var aq = bytes_concat(connid, int_to_bytes(1, 4))
+    aq = bytes_concat(aq, trans)
+    aq = bytes_concat(aq, ih)
+    aq = bytes_concat(aq, pid)
+    aq = bytes_concat(aq, int_to_bytes(0, 8))
+    aq = bytes_concat(aq, int_to_bytes(int(left), 8))
+    aq = bytes_concat(aq, int_to_bytes(0, 8))
+    aq = bytes_concat(aq, int_to_bytes(int(event), 4))
+    aq = bytes_concat(aq, int_to_bytes(0, 4))
+    aq = bytes_concat(aq, int_to_bytes(random_int(60000), 4))
+    aq = bytes_concat(aq, int_to_bytes(200, 4))
+    aq = bytes_concat(aq, int_to_bytes(int(port), 2))
+    var s2 = true
+    try:
+        udp_send(sock, host, p, aq)
+    catch e2:
+        s2 = false
+    if not s2:
+        udp_close(sock)
+        return []
+    if len(fd_wait(sock, 2500)) == 0:
+        udp_close(sock)
+        return []
+    var r2 = udp_recv(sock, 1500)
+    udp_close(sock)
+    if r2 == null:
+        return []
+    var d2 = bytes(r2["data"])
+    # 校验 announce 响应 action==1（4 字节大端）。action==3 是 tracker 返回的错误响应，
+    # 直接丢弃，避免把错误字符串误当 peer 解析（真机实测：部分 tracker 对未知种子回 action=3）。
+    var act2 = -1
+    if bytes_len(d2) >= 8:
+        act2 = bytes_get(d2, 0) * 16777216 + bytes_get(d2, 1) * 65536 + bytes_get(d2, 2) * 256 + bytes_get(d2, 3)
+    if act2 != 1:
+        if act2 == 3:
+            print("error: udp tracker announce 错误响应 (action=3)")
+        return []
     var peers = []
     var off = 20
     while off + 6 <= bytes_len(d2):

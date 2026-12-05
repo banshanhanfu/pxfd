@@ -11,6 +11,11 @@ def pfd_bitfield_all(npieces):
     return out
 
 def pfd_bt_tracker_announce(announce, ih, pid, port, left):
+    # UDP tracker（BEP-15）：走自研 UDP announce（原来只走 HTTP，udp:// 永远发不出去）；
+    # HTTP/HTTPS tracker 仍走原 GET。
+    if starts_with(str(announce), "udp://"):
+        pfd_udp_tracker_announce(str(announce), ih, pid, port, left, 2)
+        return
     var sep = "?"
     if pfd_find(announce, "?") >= 0:
         sep = "&"
@@ -128,9 +133,13 @@ def pfd_bt_start_seed(t, out, dir, port, seedtime):
         return
     var hpid = sha1(str(now_ms()))
     var ourpid = bytes("-PF0100-" + hpid[0:12])
-    if str(t["announce"]) != "":
-        pfd_bt_tracker_announce(str(t["announce"]), ih, ourpid, port, 0)
-        print("seed: tracker announce port=" + str(port))
+    var trk = t["trackers"]
+    if len(trk) > 0:
+        var tki = 0
+        while tki < len(trk):
+            pfd_bt_tracker_announce(str(trk[tki]), ih, ourpid, port, 0)
+            tki += 1
+        print("seed: tracker announce port=" + str(port) + " (" + str(len(trk)) + " trackers)")
     if len(PFD_DHT_TOKENS) == 0 and len(PFD_BT_NODES) > 0:
         pfd_dht_lookup(ih)
     if len(PFD_DHT_TOKENS) > 0:
