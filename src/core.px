@@ -187,6 +187,7 @@ def pfd_probe(url):
             tmo0 = int(PFD_OPTS["timeout_ms"])
         var rx = pfd_http_ex(url, "GET", {"Range": "bytes=0-0"}, "info", tmo0, 0)
         if not rx["ok"]:
+            print("error: 探活失败（" + str(rx["err"]) + "）")
             return out
         var st0 = int(rx["status"])
         out["status"] = st0
@@ -430,6 +431,7 @@ def pfd_http_get2(url, purpose):
                 tmo1 = int(PFD_OPTS["timeout_ms"])
             var rx1 = pfd_http_ex(url, "GET", {}, purpose, tmo1, -1)
             if not rx1["ok"]:
+                print("error: 代理请求失败（" + str(rx1["err"]) + "）")
                 return {"ok": false, "status": 0, "body": bytes("")}
             var ce1 = ""
             if rx1["headers"].has("content-encoding"):

@@ -96,7 +96,7 @@ def pfd_io_readline(fd, tid):
             return tail
         if f < 0:
             tos += 1
-            if tos >= 6:
+            if tos >= 20:
                 pfd_io_buf_set(fd, tid, bytes(""))
                 return ""
 
@@ -118,7 +118,7 @@ def pfd_io_readn(fd, tid, n):
             return buf
         if f < 0:
             tos += 1
-            if tos >= 6:
+            if tos >= 20:
                 pfd_io_buf_set(fd, tid, bytes(""))
                 return buf
 
@@ -136,7 +136,7 @@ def pfd_io_readall(fd, tid):
             break
         if f < 0:
             tos += 1
-            if tos >= 6:
+            if tos >= 20:
                 break
             continue
         parts.append(pfd_io_buf_get(fd, tid))
