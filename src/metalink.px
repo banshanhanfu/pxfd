@@ -71,7 +71,7 @@ def pfd_cmd_metalink(mlarg, dir):
     var text = ""
     var base = ""
     if starts_with(mlarg, "http://") or starts_with(mlarg, "https://"):
-        var mr = http_request(mlarg, "GET")
+        var mr = pfd_http_fetch(mlarg, "info")
         if int(mr["status"]) != 200:
             print("error: 取 metalink HTTP " + str(mr["status"]))
             exit(1)

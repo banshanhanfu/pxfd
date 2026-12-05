@@ -374,3 +374,13 @@ def pfd_dial_ex(host, port, purpose, allow_fallback, tmo):
         if dfd2 >= 0:
             return dfd2
     return -1
+
+
+# 统一"HTTP 取信息"入口：配了代理且应代理 → 走自研可代理 GET；否则原样 http_request（零回归）。
+def pfd_http_fetch(url, purpose):
+    var u = pfd_http_url_parts(url)
+    var host = str(u["host"])
+    if pfd_proxy_should_use(host, purpose):
+        var g = pfd_http_get2(url, purpose)
+        return {"ok": g["ok"], "status": g["status"], "body": bytes_to_str(bytes(g["body"]))}
+    return http_request(url, "GET")

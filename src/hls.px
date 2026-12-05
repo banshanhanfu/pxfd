@@ -154,7 +154,7 @@ def pfd_cmd_hls_live(url, out, dir):
         print("error: 缺少 URL")
         exit(1)
     print("HLS-LIVE " + url)
-    var r = http_request(url, "GET")
+    var r = pfd_http_fetch(url, "info")
     if int(r["status"]) != 200:
         print("error: HTTP " + str(int(r["status"])))
         exit(1)
@@ -249,7 +249,7 @@ def pfd_cmd_hls(url, out, dir):
         print("error: 缺少 URL")
         exit(1)
     print("HLS " + url)
-    var r = http_request(url, "GET")
+    var r = pfd_http_fetch(url, "info")
     if int(r["status"]) != 200:
         print("error: HTTP " + str(r["status"]))
         exit(1)
