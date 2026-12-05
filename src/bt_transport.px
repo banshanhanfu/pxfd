@@ -437,6 +437,16 @@ def pfd_bt_pex_parse(payload):
             var po = bytes_get(ab, off + 4) * 256 + bytes_get(ab, off + 5)
             PFD_BT_PEX_PEERS.append({"ip": a1 + a2, "port": po})
             i += 1
+    if type(d) == "dict" and d.has("added6"):
+        var a6 = bytes(d["added6"])
+        var n6 = bytes_len(a6) // 18
+        var i6 = 0
+        while i6 < n6:
+            var o6 = i6 * 18
+            var ip6 = pfd_ipv6_str(bytes_slice(a6, o6, o6 + 16))
+            var po6 = bytes_get(a6, o6 + 16) * 256 + bytes_get(a6, o6 + 17)
+            PFD_BT_PEX_PEERS.append({"ip": ip6, "port": po6})
+            i6 += 1
 
 def pfd_bt_send_pex(fd, pex_id, peers):
     var compact = bytes("")

@@ -21,6 +21,64 @@
 def pfd_bt_bucket_blocks():
     return 32
 
+def pfd_parse_select(spec, nfiles):
+    var sel = {}
+    var parts = split(spec, ",")
+    var i = 0
+    while i < len(parts):
+        var tok = pfd_trim(parts[i])
+        if tok != "":
+            var dash = pfd_find(tok, "-")
+            if dash > 0:
+                var lo = int(pfd_trim(tok[0:dash]))
+                var hi = int(pfd_trim(tok[dash + 1:len(tok)]))
+                var kk = lo
+                while kk <= hi:
+                    if kk >= 1 and kk <= nfiles:
+                        sel.set(str(kk), true)
+                    kk += 1
+            else:
+                var vv = int(tok)
+                if vv >= 1 and vv <= nfiles:
+                    sel.set(str(vv), true)
+        i += 1
+    return sel
+
+def pfd_bt_sel_pieces(t, plen, npieces):
+    var need = {}
+    var selall = true
+    if (not t["is_single"]) and PFD_BT_SELECT != "":
+        selall = false
+    if selall:
+        var ii = 0
+        while ii < npieces:
+            need.set(str(ii), true)
+            ii += 1
+        return need
+    var files = t["files"]
+    var sel = pfd_parse_select(PFD_BT_SELECT, len(files))
+    if len(sel) == 0:
+        var iz = 0
+        while iz < npieces:
+            need.set(str(iz), true)
+            iz += 1
+        return need
+    var fo = 0
+    var fi = 0
+    while fi < len(files):
+        var flen = int(files[fi]["length"])
+        if sel.has(str(fi + 1)) and flen > 0:
+            var pfrom = fo // plen
+            var pto = (fo + flen - 1) // plen
+            var pp = pfrom
+            while pp <= pto:
+                if pp < npieces:
+                    need.set(str(pp), true)
+                pp += 1
+        fo = fo + flen
+        fi += 1
+    return need
+
 # ---- 片内块收集：整片到齐后一次「成对归并」拼装 ----
 #   旧实现每个 16 KiB 块都整片 splice 一次（128 × 2 MiB = 256 MiB 搬运/片）。
 def pfd_bt_assemble(pm, tp):
@@ -82,6 +140,7 @@ def pfd_bt_claim(ctx, wid, have):
     var pc = ctx["pc"]
     var got = ctx["got"]
     var block = 16384
+    var needset = pfd_bt_sel_pieces(t, plen, npieces)
     var steal = int(ctx["steal"])
     var np = int(ctx["np"])
     var best = -1
@@ -556,6 +615,13 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     var piecerecv = {}
     var verified = {}
     var state = {}
+    var __mp = 0
+    while __mp < npieces:
+        if not needset.has(str(__mp)):
+            state.set("p" + str(__mp), "ok")
+            if bk.has(str(__mp)):
+                bk.remove(str(__mp))
+        __mp += 1
     var retry = {}
     var ts = {}
     var got = {}
@@ -765,6 +831,12 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     else:
         var base = pfd_join(dir, pfd_sanitize(str(t["name"])))
         var files = t["files"]
+        var selective = (not t["is_single"]) and PFD_BT_SELECT != ""
+        var selfiles = {}
+        if selective:
+            selfiles = pfd_parse_select(PFD_BT_SELECT, len(files))
+            if len(selfiles) == 0:
+                selective = false
         var fo = 0
         var fi = 0
         while fi < len(files):
@@ -779,25 +851,26 @@ def pfd_bt_download_blocks(peers, t, out, dir):
                 else:
                     rel = rel + "/" + cc
                 ci += 1
-            var fpath = pfd_join(base, rel)
-            pfd_mkdirs(pfd_dirname(fpath))
             var flen = int(fe["length"])
-            write_bytes(fpath, bytes(""))
-            var pp2 = fo // plen
-            while pp2 * plen < fo + flen and pp2 < npieces:
-                var pfirst = pp2 * plen
-                var pbuf = read_bytes(pfd_join(tmpdir, "p" + str(pp2)))
-                var a0 = fo - pfirst
-                if a0 < 0:
-                    a0 = 0
-                var b0 = fo + flen - pfirst
-                if b0 > bytes_len(pbuf):
-                    b0 = bytes_len(pbuf)
-                if b0 > a0:
-                    append_file(fpath, bytes_to_str(bytes_slice(pbuf, a0, b0)))
-                pp2 += 1
+            if (not selective) or selfiles.has(str(fi + 1)):
+                var fpath = pfd_join(base, rel)
+                pfd_mkdirs(pfd_dirname(fpath))
+                write_bytes(fpath, bytes(""))
+                var pp2 = fo // plen
+                while pp2 * plen < fo + flen and pp2 < npieces:
+                    var pfirst = pp2 * plen
+                    var pbuf = read_bytes(pfd_join(tmpdir, "p" + str(pp2)))
+                    var a0 = fo - pfirst
+                    if a0 < 0:
+                        a0 = 0
+                    var b0 = fo + flen - pfirst
+                    if b0 > bytes_len(pbuf):
+                        b0 = bytes_len(pbuf)
+                    if b0 > a0:
+                        append_file(fpath, bytes_to_str(bytes_slice(pbuf, a0, b0)))
+                    pp2 += 1
+                print("  wrote " + fpath + " (" + str(flen) + " bytes)")
             fo = fo + flen
-            print("  wrote " + fpath + " (" + str(flen) + " bytes)")
             fi += 1
         print("saved " + base + " (" + str(len(files)) + " files, sha1 ok)")
     os_remove_all(tmpdir)

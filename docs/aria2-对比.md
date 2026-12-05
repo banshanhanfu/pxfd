@@ -28,7 +28,7 @@
 | | **UDP tracker** | ✓（BEP15，自研） |
 | | **Multi-Tracker（多 tier）** | ✓（announce-list 解析 + 逐个尝试） |
 | | Fast Extension(BEP6)、MSE/PE 加密、WEB-Seed(BEP17)、LPD | ✗ |
-| | 选择性下载（multi-file/Metalink select） | ✗ |
+| | 选择性下载（multi-file `--select-file`） | ✓（多文件种子按选中文件只下所需片、只落选中文件） |
 | | 磁力链元数据交换(BEP9/10) | ✓ |
 | | 做种 | ✓（单/多文件 + 上传限速；无 choking/optimistic-unchoke/web-seed） |
 | RPC | JSON-RPC over HTTP | ✓ |
@@ -37,7 +37,7 @@
 | | 方法齐全（getPeers/getServers 真实值、changeUri 真实现、shutdown 真关、addMetalink 全量） | ~（getPeers/getServers ✓ 真实、shutdown ✓ 真关、addMetalink ✓ 全量多文件；changeUri 仍 `[0,0]` 桩） |
 | | 守护进程、session 保存/恢复、libaria2 | ✗ |
 | 其他 | 从文件/stdin 读 URI 列表、parameterized URI | ✗ |
-| | IPv6 + Happy Eyeballs | ✗ |
+| | IPv6 + Happy Eyeballs | ~（tracker/peer IPv6 解析与连接；HE 由运行时双栈逐地址承担） |
 | | 磁盘缓存、条件 GET、`--dry-run` | ✗ |
 | | Metalink chunk 校验 | ✗（只整文件 sha256） |
 

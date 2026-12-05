@@ -47,5 +47,6 @@ var PFD_PROXY = ""
 var PFD_COOKIE_JAR = {}
 var PFD_NETRC = {}
 var PFD_BT_SEED_RATE = 0
+var PFD_BT_SELECT = ""
 var PFD_UL_LAST = 0
 var PFD_UL_TOK = 0.0

@@ -135,6 +135,19 @@ def pfd_bt_torrent(b):
     t["trackers"] = tl
     return t
 
+def pfd_ipv6_str(b):
+    var hx = "0123456789abcdef"
+    var out = ""
+    var g = 0
+    while g < 8:
+        var hi = bytes_get(b, g * 2)
+        var lo = bytes_get(b, g * 2 + 1)
+        if g > 0:
+            out = out + ":"
+        out = out + hx[hi // 16] + hx[hi % 16] + hx[lo // 16] + hx[lo % 16]
+        g += 1
+    return out
+
 def pfd_bt_peers(announce, ih, pid, length):
     var sep = "?"
     if pfd_find(announce, "?") >= 0:
@@ -193,6 +206,17 @@ def pfd_bt_peers(announce, ih, pid, length):
         elif type(pb) == "list":
             for pd in pb:
                 peers.append({"ip": bytes_to_str(pd["ip"]), "port": int(pd["port"])})
+    if type(pr) == "dict" and pr.has("peers6"):
+        var pb6 = pr["peers6"]
+        if type(pb6) == "bytes":
+            var n6 = bytes_len(pb6) // 18
+            var j6 = 0
+            while j6 < n6:
+                var off6 = j6 * 18
+                var ip6 = pfd_ipv6_str(bytes_slice(pb6, off6, off6 + 16))
+                var po6 = bytes_get(pb6, off6 + 16) * 256 + bytes_get(pb6, off6 + 17)
+                peers.append({"ip": ip6, "port": po6})
+                j6 += 1
     return peers
 
 def pfd_udp_tracker(url, ih, pid, leftp):
