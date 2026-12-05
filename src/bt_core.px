@@ -144,16 +144,29 @@ def pfd_bt_peers(announce, ih, pid, length):
     var q3 = "&left=" + str(length) + "&compact=1"
     var url = announce + sep + q1 + q2 + q3
     var resp = {}
+    # W60（pxfd 缺陷）：http_request 返回的是 result 对象，type() 报 "result" 而不是 "dict"。
+    #   W56 那句 `if type(resp) != "dict"` 于是把**每一个** HTTP tracker 都判成「响应异常」丢弃
+    #   （真机日志里三条 `error: tracker 响应异常（非 dict）` 就是本磁力的三个 http:// tracker）。
+    #   正确做法：只看能不能拿到 status；拿不到再放弃。
+    #   同时必须显式给 timeout_ms：不给时默认超时可以拖到分钟级，整条 magnet 卡在 tracker 阶段
+    #   （实测 16:26 那次 2 分钟零输出、CPU 0.09s）。
+    var o = {}
+    o.set("timeout_ms", 8000)
     try:
-        resp = http_request(url, "GET")
+        resp = http_request(url, "GET", null, null, o)
     catch e:
         print("error: tracker 请求失败: " + str(e))
         return []
-    # W56：tracker 失败时 http_request 可能返回字符串而非 dict ⇒ 直接索引会 R1002 杀进程
-    if type(resp) != "dict" or not resp.has("status"):
-        print("error: tracker 响应异常（非 dict）")
+    var stt = -1
+    var __okst = true
+    try:
+        stt = int(resp["status"])
+    catch e9:
+        __okst = false
+    if not __okst:
+        print("error: tracker 响应异常（取不到 status）")
         return []
-    if int(resp["status"]) != 200:
+    if stt != 200:
         print("error: tracker HTTP " + str(resp["status"]))
         return []
     # W57：坏 bencode（被劫持/返回 HTML）会让 pfd_bt_dec 抛运行时错误 ⇒ 整进程死

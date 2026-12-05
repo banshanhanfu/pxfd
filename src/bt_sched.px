@@ -1,16 +1,32 @@
-def pfd_bt_send_req(fd, idx, begin, length):
-    var req = bytes_concat(int_to_bytes(idx, 4), int_to_bytes(begin, 4))
-    req = bytes_concat(req, int_to_bytes(length, 4))
-    pfd_bt_send_msg(fd, 6, req)
+# ============================================================
+# bt_sched.px —— BT 下载调度（W60：按片分桶 + 槽位 12 + 好 peer 记分复用）
+#
+# 为什么要动（见 docs/WIN32_LEDGER.md W60）：
+#   W59 的调度单位是「块」：每个 worker 扫全局未领取块列表，从第一块开始拿。
+#   后果是一片（2 MiB = 128 块）被十几个 peer 各拿几块切碎，谁都拼不齐 ——
+#   真机实测「收 0.703 MB，最大片 720/2048 KB，完成 0/4418 片」。
+#   W59 又只有 6 个槽位，而做种者是「轮换 unchoke」的（探针实测：全量种子
+#   unchoke 14.6s → 给 4 块 → 10s 后 choke），窗口一开必须多槽位同时压上。
+#
+# 本版三条改动：
+#   1) 请求单位 = 桶：同一片内连续的 32 块（512 KiB）。一个桶同一时刻只属于
+#      一个 worker；认领时优先「已有进度」的片，让接近完成的片尽快收口。
+#      片内块数据与进度（pbm/pc）跨 worker 共享，所以换人接手不丢已收块。
+#   2) 槽位 6 → 12（K=12），槽位一空立刻从候选中补。
+#   3) 好 peer 记分复用：给过字节的 peer 回「热队列」再压（最多 3 轮），
+#      沉默 peer 两次失败即淘汰；每次认领/退出都留痕。
+# ============================================================
 
-# W59：片内块收集 —— 收到就按 begin 存进 map，整片到齐后一次拼装。
-#   旧实现 pfd_bytes_splice 每来一个 16 KiB 块就把整片（2 MiB）复制一遍：
-#   128 块 × 2 MiB = 256 MiB 内存搬运/片（W58 实测 150s 墙钟里 72.5s 在 CPU 上）。
-#   这里改成「成对归并」：每轮把块两两拼接、长度减半，总拷贝 ≈ 2×片大小。
-def pfd_bt_assemble(pm, tp2):
+# 每桶块数：32 × 16 KiB = 512 KiB
+def pfd_bt_bucket_blocks():
+    return 32
+
+# ---- 片内块收集：整片到齐后一次「成对归并」拼装 ----
+#   旧实现每个 16 KiB 块都整片 splice 一次（128 × 2 MiB = 256 MiB 搬运/片）。
+def pfd_bt_assemble(pm, tp):
     var cur = []
     var b = 0
-    while b < tp2:
+    while b < tp:
         var k = str(b)
         if not pm.has(k):
             return bytes("")
@@ -34,330 +50,290 @@ def pfd_bt_assemble(pm, tp2):
         cur = nx
     return bytes(cur[0])
 
-# W59：把一片的收集状态与已接管的块一起放回可申请状态（sha 不符 / 块不连续时用）
-def pfd_bt_reset_piece(pk, claimed, got, piecemap, piecerecv):
-    if piecemap.has(pk):
-        piecemap.remove(pk)
-    piecerecv.set(pk, 0)
-    var ck = claimed.keys()
-    var i = 0
-    while i < len(ck):
-        if starts_with(str(ck[i]), pk + ":"):
-            claimed.remove(str(ck[i]))
-        i += 1
-    var gk = got.keys()
-    var j = 0
-    while j < len(gk):
-        if starts_with(str(gk[j]), pk + ":"):
-            got.remove(str(gk[j]))
-        j += 1
+def pfd_bt_bucket_key(pk, seq):
+    return pk + "#" + str(seq)
 
-def pfd_bt_mark_err(state, start, end):
-    var p = start
-    while p < end:
-        state.set("p" + str(p), "err")
-        p += 1
+# 把一片切成桶：返回 [[bstart, bend, seq], ...]（块下标，bend 不含）
+def pfd_bt_piece_buckets(tp, block, seqbase):
+    var nb = (tp + block - 1) // block
+    var per = pfd_bt_bucket_blocks()
+    var out = []
+    var s = 0
+    var seq = 0
+    while s < nb:
+        var e = s + per
+        if e > nb:
+            e = nb
+        var it = []
+        it.append(s)
+        it.append(e)
+        it.append(seqbase + seq)
+        out.append(it)
+        s = e
+        seq += 1
+    return out
 
-def pfd_bt_worker(peer, t, start, end, tmpdir, state):
-    var piece_length = int(t["piece_length"])
-    var length = int(t["length"])
-    var pieces = t["pieces"]
+# ---- 认领一个桶：优先「已有进度」的片，其次后面的片 ----
+def pfd_bt_claim(ctx, wid, have):
+    var bk = ctx["bk"]
+    var claimed = ctx["cl"]
+    var ts = ctx["ts"]
+    var vf = ctx["vf"]
+    var pc = ctx["pc"]
+    var got = ctx["got"]
     var block = 16384
-    var fd = tcp_connect(str(peer["ip"]), int(peer["port"]))
-    var pid = bytes("-PF0100-" + sha1(str(now_ms()) + str(random_int(1000000)))[0:12])
-    if not pfd_bt_handshake(fd, t["info_hash"], pid):
-        pfd_bt_mark_err(state, start, end)
-        tcp_close(fd)
-        return
-    pfd_bt_ext_greet(fd)
-    pfd_bt_send_msg(fd, 2, bytes(""))
-    var unchoked = false
-    while true:
-        var m = pfd_bt_read_msg(fd)
-        if m["id"] == -1:
-            break
-        if m["id"] == 1:
-            unchoked = true
-            break
-    if not unchoked:
-        pfd_bt_mark_err(state, start, end)
-        tcp_close(fd)
-        return
-    var blocks = []
-    var p = start
-    while p < end:
-        var pstart = p * piece_length
-        var thisplen = piece_length
-        if pstart + thisplen > length:
-            thisplen = length - pstart
-        var b = 0
-        while b < thisplen:
-            var reql = block
-            if b + reql > thisplen:
-                reql = thisplen - b
-            blocks.append([p, b, reql])
-            b += reql
+    var steal = int(ctx["steal"])
+    var np = int(ctx["np"])
+    var best = -1
+    var bestb = []
+    var bestprog = -1
+    var p = 0
+    while p < np:
+        var pk = str(p)
+        if not vf.has(pk):
+            var okh = true
+            if len(have) > 0 and not have.has(pk):
+                okh = false
+            if okh:
+                var prog = 0
+                if pc.has(pk):
+                    prog = int(pc[pk])
+                if prog > bestprog:
+                    var arr = bk[pk]
+                    var i = 0
+                    while i < len(arr):
+                        var e = arr[i]
+                        var k = pfd_bt_bucket_key(pk, int(e[2]))
+                        var free = false
+                        if not claimed.has(k):
+                            free = true
+                        else:
+                            var c0 = 0
+                            if ts.has(k):
+                                c0 = int(ts[k])
+                            if now_ms() - c0 > steal:
+                                free = true
+                        # W60（pxfd 缺陷）：桶里的块如果已经全在 got 里（换 peer 接手时常见），
+                        #   再认这个桶 ⇒ 请求循环里一块都不用发 ⇒ 立刻「发完」再认同一个桶，
+                        #   形成 100% CPU 的死循环、内存一路涨、连接断了也不会退出。
+                        #   实测（hongfuyuan 16:41）：单 peer 收满 512 KB = 恰好一个桶后，
+                        #   CPU 从 0.9s 飙到 139s、WS 89→121 MB、日志再无任何输出。
+                        #   所以「已收满的桶」必须直接跳过。
+                        if free:
+                            var need = 0
+                            var bb = int(e[0])
+                            var be = int(e[1])
+                            while bb < be:
+                                if not got.has(pk + ":" + str(bb * block)):
+                                    need += 1
+                                bb += 1
+                            if need == 0:
+                                free = false
+                        if free:
+                            best = p
+                            bestb = e
+                            bestprog = prog
+                            i = len(arr)
+                        else:
+                            i += 1
         p += 1
-    var bufs = {}
-    var recvmap = {}
-    var verified = {}
-    var totalblocks = len(blocks)
-    var outstanding = 0
-    var nexti = 0
-    var W = 32
-    var completed = 0
-    while nexti < totalblocks and outstanding < W:
-        var bl = blocks[nexti]
-        pfd_bt_send_req(fd, int(bl[0]), int(bl[1]), int(bl[2]))
-        nexti += 1
-        outstanding += 1
-    while completed < totalblocks:
-        var mm = pfd_bt_read_msg(fd)
-        if mm["id"] == -1:
-            pfd_bt_mark_err(state, start, end)
-            tcp_close(fd)
-            return
-        if mm["id"] == 20:
-            continue
-        if mm["id"] == 0:
-            choked = true
-            var qi = 0
-            while qi < len(inflight):
-                if ts.has(inflight[qi]):
-                    ts.set(inflight[qi], 0)
-                qi += 1
-            inflight = []
-            outstanding = 0
-            print("  [w" + str(wid) + "] 被 choke，悬空请求作废 ← " + pname)
-            continue
-        if mm["id"] == 1:
-            choked = false
-            print("  [w" + str(wid) + "] 重新 unchoke ← " + pname)
-            continue
-        if mm["id"] == 7:
-            lastdata = now_ms()
-            var pay = mm["payload"]
-            var midx = pfd_be32(pay, 0)
-            var mbeg = pfd_be32(pay, 4)
-            var dbytes = bytes_slice(pay, 8, bytes_len(pay))
-            var key = str(midx)
-            var ps2 = midx * piece_length
-            var tp2 = piece_length
-            if ps2 + tp2 > length:
-                tp2 = length - ps2
-            if not bufs.has(key):
-                bufs.set(key, pfd_zeros(tp2))
-                recvmap.set(key, 0)
-            bufs.set(key, pfd_bytes_splice(bytes(bufs[key]), mbeg, dbytes))
-            recvmap.set(key, int(recvmap[key]) + bytes_len(dbytes))
-            completed += 1
-            outstanding -= 1
-            if int(recvmap[key]) >= tp2 and not verified.has(key):
-                var buf = bytes(bufs[key])
-                var ph = to_lower(sha1(buf))
-                var exp = to_lower(bytes_to_hex(bytes_slice(pieces, midx * 20, midx * 20 + 20)))
-                if ph != exp:
-                    pfd_bt_mark_err(state, start, end)
-                    tcp_close(fd)
-                    return
-                verified.set(key, true)
-                write_bytes(pfd_join(tmpdir, "p" + str(midx)), buf)
-                state.set("p" + key, "ok")
-            if nexti < totalblocks:
-                var bl2 = blocks[nexti]
-                pfd_bt_send_req(fd, int(bl2[0]), int(bl2[1]), int(bl2[2]))
-                nexti += 1
-                outstanding += 1
-    tcp_close(fd)
+    if best < 0:
+        return []
+    var key = pfd_bt_bucket_key(str(best), int(bestb[2]))
+    claimed.set(key, wid)
+    ts.set(key, now_ms())
+    var r = []
+    r.append(best)
+    r.append(int(bestb[0]))
+    r.append(int(bestb[1]))
+    r.append(int(bestb[2]))
+    return r
 
-def pfd_bt_download_peers(peers, t, out, dir):
-    var piece_length = int(t["piece_length"])
-    var length = int(t["length"])
-    var npieces = (length + piece_length - 1) // piece_length
-    var tmpdir = pfd_join(dir, ".pxfd-bt-" + str(now_ms()))
-    pfd_mkdirs(tmpdir)
-    var state = {}
-    var K = len(peers)
-    if K > 4:
-        K = 4
-    var w = 0
-    while w < K:
-        var start = w * npieces // K
-        var end = (w + 1) * npieces // K
-        if end > start:
-            spawn pfd_bt_worker(peers[w], t, start, end, tmpdir, state)
-        w += 1
-    while true:
-        var okc = 0
-        var errf = false
-        var i = 0
-        while i < npieces:
-            var key = "p" + str(i)
-            if state.has(key):
-                var v = str(state[key])
-                if v == "ok":
-                    okc += 1
-                elif v == "err":
-                    errf = true
-            i += 1
-        if errf:
-            print("error: BT 部分分片下载失败（peer 错误）")
-            exit(1)
-        if okc >= npieces:
-            break
-        sleep(200)
-    var filebytes = bytes("")
-    var pi = 0
-    while pi < npieces:
-        filebytes = bytes_concat(filebytes, read_bytes(pfd_join(tmpdir, "p" + str(pi))))
-        pi += 1
-    os_remove_all(tmpdir)
-    if bytes_len(filebytes) != length:
-        print("error: 大小不符 " + str(bytes_len(filebytes)) + "/" + str(length))
-        exit(1)
-    var name = out
-    if name == "":
-        name = pfd_sanitize(str(t["name"]))
-    var target = pfd_join(dir, name)
-    if t["is_single"]:
-        write_bytes(target, filebytes)
-        var summ = "saved " + target + " (" + str(bytes_len(filebytes)) + " bytes, "
-        print(summ + str(npieces) + " pieces/" + str(K) + " peers, sha1 ok)")
+def pfd_bt_release(ctx, pk, seq, wid):
+    var claimed = ctx["cl"]
+    var ts = ctx["ts"]
+    var k = pfd_bt_bucket_key(pk, seq)
+    if claimed.has(k):
+        if str(claimed[k]) == wid:
+            claimed.remove(k)
+    ts.set(k, 0)
+
+def pfd_bt_drop_piece(ctx, pk, wid):
+    var bk = ctx["bk"]
+    if not bk.has(pk):
+        return
+    var arr = bk[pk]
+    var i = 0
+    while i < len(arr):
+        pfd_bt_release(ctx, pk, int(arr[i][2]), wid)
+        i += 1
+
+# ---- 好 peer 记分：给过字节 → 热队列；两次零收获 → 淘汰 ----
+def pfd_bt_note(ctx, peer, myb, myp):
+    var pool = ctx["pool"]
+    var k = str(peer["ip"]) + ":" + str(peer["port"])
+    var e = {}
+    if pool.has(k):
+        e = pool[k]
+    var b = 0
+    if e.has("b"):
+        b = int(e["b"])
+    var pcn = 0
+    if e.has("p"):
+        pcn = int(e["p"])
+    var f = 0
+    if e.has("f"):
+        f = int(e["f"])
+    var ru = 0
+    if e.has("ru"):
+        ru = int(e["ru"])
+    e.set("b", b + myb)
+    e.set("p", pcn + myp)
+    if myb > 0:
+        e.set("ru", ru + 1)
+        if ru + 1 >= 3:
+            e.set("s", "done")
+        else:
+            e.set("s", "hot")
     else:
-        var base = pfd_join(dir, pfd_sanitize(str(t["name"])))
-        var files = t["files"]
-        var fo = 0
-        var fi = 0
-        while fi < len(files):
-            var fe = files[fi]
-            var comps = fe["path"]
-            var rel = ""
-            var ci = 0
-            while ci < len(comps):
-                var cc = pfd_sanitize(str(comps[ci]))
-                if rel == "":
-                    rel = cc
-                else:
-                    rel = rel + "/" + cc
-                ci += 1
-            var fpath = pfd_join(base, rel)
-            pfd_mkdirs(pfd_dirname(fpath))
-            var flen = int(fe["length"])
-            write_bytes(fpath, bytes_slice(filebytes, fo, fo + flen))
-            fo = fo + flen
-            print("  wrote " + fpath + " (" + str(flen) + " bytes)")
-            fi += 1
-        var msum = "saved " + base + " (" + str(len(files)) + " files, "
-        print(msum + str(bytes_len(filebytes)) + " bytes, sha1 ok)")
-    if len(PFD_BT_PEX_PEERS) > 0:
-        print("PEX peers learned: " + str(len(PFD_BT_PEX_PEERS)))
+        e.set("f", f + 1)
+        if f + 1 >= 2:
+            e.set("s", "dead")
+        else:
+            e.set("s", "done")
+    pool.set(k, e)
 
-def pfd_tcp_set_timeout(fd, ms):
-    var o = {}
-    o.set("read_timeout_ms", ms)
-    o.set("nodelay", true)
-    tcp_opt(fd, o)
+# 取下一个候选：热队列优先，其次没试过的
+def pfd_bt_next(ctx):
+    var pool = ctx["pool"]
+    var pd = ctx["pd"]
+    var run = ctx["run"]
+    var ks = pool.keys()
+    var i = 0
+    while i < len(ks):
+        var k = str(ks[i])
+        var e = pool[k]
+        if str(e["s"]) == "hot" and not run.has(k):
+            return pd[k]
+        i += 1
+    i = 0
+    while i < len(ks):
+        var k2 = str(ks[i])
+        var e2 = pool[k2]
+        if str(e2["s"]) == "new" and not run.has(k2):
+            return pd[k2]
+        i += 1
+    # W60：薄 swarm 兜底 —— 队列见底但还有「试过、没被淘汰」的 peer 时回收再试。
+    #   实测（hongfuyuan 16:52）：整个磁力只有 1 个可用 seed，它第一轮 unchoke 给了
+    #   512 KB，第二轮 65s 没 unchoke 就被判 done，此后 4 个候选全部用尽 ⇒ 直接失败退出，
+    #   而那个 seed 其实还在。这里允许 done 的 peer 回收，最多 3 次（f 计数）、
+    #   给过字节的最多 4 轮（ru 计数）。
+    i = 0
+    while i < len(ks):
+        var k3 = str(ks[i])
+        var e3 = pool[k3]
+        if str(e3["s"]) == "done" and not run.has(k3):
+            var f3 = 0
+            if e3.has("f"):
+                f3 = int(e3["f"])
+            var r3 = 0
+            if e3.has("ru"):
+                r3 = int(e3["ru"])
+            if f3 < 3 and r3 < 4:
+                e3.set("s", "new")
+                pool.set(k3, e3)
+                return pd[k3]
+        i += 1
+    return {}
 
-def pfd_readn_ex(fd, n):
-    # W58：与 bt_transport.pfd_readn_budget 同一实现（轮询可读，不靠 SO_RCVTIMEO）
-    return pfd_readn_budget(fd, n, PFD_BT_TIMEOUT)
+# ---- 位图 / have 解析 ----
+def pfd_bt_parse_bf(have, bf, np):
+    var bi = 0
+    while bi < np:
+        var bytei = bi // 8
+        if bytei < bytes_len(bf):
+            var bytev = bytes_get(bf, bytei)
+            var bitpos = 7 - (bi % 8)
+            var div = 1
+            var kb = 0
+            while kb < bitpos:
+                div = div * 2
+                kb += 1
+            if (bytev // div) % 2 == 1:
+                have.set(str(bi), true)
+        bi += 1
 
-def pfd_bt_read_msg_ex(fd):
-    var lr = pfd_readn_ex(fd, 4)
-    if str(lr["status"]) != "ok":
-        return {"id": -1, "payload": bytes(""), "status": str(lr["status"])}
-    var lb = bytes(lr["data"])
-    var ln = pfd_be32(lb, 0)
-    if ln == 0:
-        return {"id": -2, "payload": bytes(""), "status": "ok"}
-    var br = pfd_readn_ex(fd, ln)
-    if str(br["status"]) != "ok":
-        return {"id": -1, "payload": bytes(""), "status": str(br["status"])}
-    var body = bytes(br["data"])
-    return {"id": bytes_get(body, 0), "payload": bytes_slice(body, 1, ln), "status": "ok"}
+def pfd_bt_worker_exit(ctx, peer, widkey, myb, myp, exhaust):
+    # exhaust=true 表示「本 worker 已无桶可领」（不是被 choke/超时赶走）：
+    #   这种 peer 即使给过字节也不回热队列 —— 否则会空转复发。
+    pfd_bt_note(ctx, peer, myb, myp)
+    if exhaust:
+        var pool = ctx["pool"]
+        var k = str(peer["ip"]) + ":" + str(peer["port"])
+        if pool.has(k):
+            var e = pool[k]
+            e.set("s", "done")
+            pool.set(k, e)
+    var state = ctx["st"]
+    state.set(widkey, "done")
 
-def pfd_bt_block_worker(peer, ctx, wid):
+# ============================================================
+# 一个槽位 = 一个 peer：连上 → 等 unchoke → 反复「认领桶 → 请求 → 收块」
+# 协程里跑，所有网络调用只用 _ex（不抛）版本；任何异常路径都必须走 exit 留痕。
+# ============================================================
+def pfd_bt_bucket_worker(peer, ctx, wid):
     var t = ctx["t"]
-    var blocks = ctx["blocks"]
-    var claimed = ctx["claimed"]
-    var piecebuf = ctx["pb"]
+    var bk = ctx["bk"]
+    var got = ctx["got"]
     var piecemap = ctx["pbm"]
     var piecerecv = ctx["pc"]
-    var rbx = ctx["rb"]
-    var verified = ctx["vf"]
+    var vf = ctx["vf"]
     var state = ctx["st"]
     var tmpdir = ctx["td"]
     var retry = ctx["rt"]
-    var ts = ctx["ts"]
-    var got = ctx["got"]
-    var rl = ctx["rl"]
-    var rate = int(ctx["rate"])
-    var steal = int(ctx["steal"])
-    var piece_length = int(t["piece_length"])
+    var rbx = ctx["rb"]
     var length = int(t["length"])
+    var plen = int(t["piece_length"])
     var pieces = t["pieces"]
+    var np = int(ctx["np"])
+    var block = 16384
     var widkey = "w" + str(wid)
-    # W57：本函数跑在 spawn 出来的协程里，而协程内 try/catch **接不住**运行时错误
-    #   （实测：主协程能接，协程里会直接被隔离杀掉，多协程并发触发还会段错误）。
-    #   所以连接 / 握手 / 发送全部改用 _ex 版本（返回 dict、不抛），失败就干净退出本 worker，
-    #   绝不让 "net: 发送失败" 把整个下载协程干掉。
-    var fd = -1
     var pname = str(peer["ip"]) + ":" + str(peer["port"])
-    var __co = {}
-    __co.set("timeout_ms", 8000)
-    var __cd = tcp_connect_ex(str(peer["ip"]), int(peer["port"]), __co)
-    if type(__cd) == "dict" and __cd.has("ok") and __cd["ok"]:
-        fd = int(__cd["fd"])
+    var myb = 0
+    var myp = 0
+    var exhaust = false
+    var fd = -1
+    var co = {}
+    co.set("timeout_ms", 8000)
+    var cd = tcp_connect_ex(str(peer["ip"]), int(peer["port"]), co)
+    if type(cd) == "dict" and cd.has("ok") and cd["ok"]:
+        fd = int(cd["fd"])
     if fd < 0:
-        # W58：worker 的每条退出路径都必须留痕 —— 否则「批里到底谁死了」只能靠猜
         print("  [w" + str(wid) + "] connect 失败 " + pname)
-        state.set("w" + str(wid), "done")
+        pfd_bt_worker_exit(ctx, peer, widkey, 0, 0, false)
         return
     pfd_tcp_set_timeout(fd, PFD_BT_TIMEOUT)
     var pid = bytes("-PF0100-" + sha1(str(now_ms()) + str(random_int(1000000)) + str(wid))[0:12])
     if not pfd_bt_handshake_ex(fd, t["info_hash"], pid):
         print("  [w" + str(wid) + "] 握手失败 " + pname)
-        state.set("w" + str(wid), "done")
         tcp_close(fd)
+        pfd_bt_worker_exit(ctx, peer, widkey, 0, 0, false)
         return
     pfd_bt_ext_greet_ex(fd)
-    # W57：握手后必须发自己的 bitfield（全 0，表示「我一片都没有」）。
-    #   实测：不发 bitfield 时，一部分客户端（libtorrent 系）**永远不 unchoke** ——
-    #   两个 peer 连上后 60s 一个字节都没给，Socket 收包队列始终为 0。
-    var __nbf = (int(ctx["np"]) + 7) // 8
-    pfd_bt_send_msg_ex(fd, 5, pfd_zeros(__nbf))
+    # 必须先发自己的 bitfield（全 0：我一片都没有），否则一部分客户端永不 unchoke
+    pfd_bt_send_msg_ex(fd, 5, pfd_zeros((np + 7) // 8))
     pfd_bt_send_msg_ex(fd, 2, bytes(""))
     var unchoked = false
-    # W59：先弄清这个 peer 到底有哪些片（bitfield / have），只向它要它有的片。
-    #   旧实现完全不看 bitfield：对只下过前几片的「部分做种者」也照样要第 0 片，对端静默丢弃
-    #   ⇒ outstanding 永不归零、slot 空转到读超时。实测（hongfuyuan 15:00）：158 个 peer
-    #   只有 3 个 unchoke，9 分钟收 2 MB 全散在别人没有的片上，完成 0/4418 片。
     var have = {}
-    # W57：不能再依赖 tcp_opt(read_timeout_ms) 来终止等待 —— 实测该超时对 tcp_recv_ex 不生效，
-    #   会一直阻塞（进程卡 4 分钟无输出）。改成 fd_wait 轮询 + 自己算截止时间。
-    var __u0 = now_ms()
-    while now_ms() - __u0 < 65000:
+    var u0 = now_ms()
+    while now_ms() - u0 < 65000:
         if len(fd_wait(fd, 400)) == 0:
             continue
         var m0 = pfd_bt_read_msg_ex(fd)
         if m0["id"] == -1:
             break
         if m0["id"] == 5:
-            var bf = bytes(m0["payload"])
-            var bi = 0
-            while bi < int(ctx["np"]):
-                var bytei = bi // 8
-                if bytei < bytes_len(bf):
-                    var bytev = bytes_get(bf, bytei)
-                    var bitpos = 7 - (bi % 8)
-                    var div = 1
-                    var kb = 0
-                    while kb < bitpos:
-                        div = div * 2
-                        kb += 1
-                    if (bytev // div) % 2 == 1:
-                        have.set(str(bi), true)
-                bi += 1
+            pfd_bt_parse_bf(have, bytes(m0["payload"]), np)
         if m0["id"] == 4:
             var pl0 = bytes(m0["payload"])
             if bytes_len(pl0) >= 4:
@@ -365,213 +341,217 @@ def pfd_bt_block_worker(peer, ctx, wid):
         if m0["id"] == 1:
             unchoked = true
             break
-    if len(have) > 0:
-        print("  [w" + str(wid) + "] 对端有 " + str(len(have)) + "/" + str(int(ctx["np"])) + " 片 ← " + pname)
     if not unchoked:
-        print("  [w" + str(wid) + "] 65s 未被 unchoke，换 peer " + pname)
-        state.set("w" + str(wid), "done")
+        print("  [w" + str(wid) + "] 65s 未 unchoke，换 peer " + pname)
         tcp_close(fd)
+        pfd_bt_worker_exit(ctx, peer, widkey, 0, 0, false)
         return
-    print("  [w" + str(wid) + "] unchoked ← " + pname)
-    var outstanding = 0
+    if len(have) > 0:
+        print("  [w" + str(wid) + "] 对端有 " + str(len(have)) + "/" + str(np) + " 片 ← " + pname)
+    else:
+        print("  [w" + str(wid) + "] unchoked（未给 bitfield）← " + pname)
+    # ---- 主循环 ----
     var W = 16
-    var inflight = []
-    var totalblocks = len(blocks)
-    var idle = 0
-    # W59：必须理睬 choke / unchoke。实测（hongfuyuan 15:30）：两个 4418/4418 的全量做种者
-    #   unchoke 后一个字节不给，连接一直 Established、keep-alive 不断 —— 因为对端很快又发了
-    #   choke(0)，而我们完全不看 id 0/1，于是一批「发出去的请求」永远悬在空中，slot 死锁。
+    var cur = -1
+    var curpk = ""
+    var curseq = 0
+    var bi = 0
+    var bend = 0
+    var outstanding = 0
+    var inflight = {}
     var choked = false
     var lastdata = now_ms()
     while true:
-        while outstanding < W and not choked:
-            var found = -1
-            var idx = 0
-            while idx < totalblocks:
-                var bp = int(blocks[idx][0])
-                var key = str(bp) + ":" + str(int(blocks[idx][1]))
-                var canuse = false
-                var mine = true
-                if len(have) > 0 and not have.has(str(bp)):
-                    mine = false
-                if mine and not verified.has(str(bp)) and not got.has(key):
-                    if not claimed.has(key):
-                        canuse = true
-                    else:
-                        var cts = 0
-                        if ts.has(key):
-                            cts = int(ts[key])
-                        if now_ms() - cts > steal:
-                            canuse = true
-                if canuse:
-                    claimed.set(key, widkey)
-                    ts.set(key, now_ms())
-                    if str(claimed[key]) == widkey:
-                        found = idx
-                    idx = totalblocks
+        if cur >= 0:
+            if vf.has(curpk):
+                pfd_bt_release(ctx, curpk, curseq, widkey)
+                cur = -1
+                continue
+        if cur < 0 and not choked:
+            var nb = pfd_bt_claim(ctx, widkey, have)
+            if len(nb) == 0:
+                exhaust = true
+                break
+            cur = int(nb[0])
+            curpk = str(cur)
+            curseq = int(nb[3])
+            bi = int(nb[1])
+            bend = int(nb[2])
+            inflight = {}
+            outstanding = 0
+        while outstanding < W and bi < bend and not choked:
+            var ps = cur * plen
+            var tp = plen
+            if ps + tp > length:
+                tp = length - ps
+            var boff = bi * block
+            var blen = block
+            if boff + blen > tp:
+                blen = tp - boff
+            var bkey0 = curpk + ":" + str(boff)
+            if got.has(bkey0):
+                bi += 1
+            else:
+                if pfd_bt_send_req_ex(fd, cur, boff, blen):
+                    inflight.set(bkey0, true)
+                    outstanding += 1
+                    bi += 1
                 else:
-                    idx += 1
-            if found < 0:
+                    choked = true
+        # 注意顺序：choke 分支必须在「桶已发完」之前判。
+        #   W60 自测踩到的死循环：被 choke 时若当前桶恰好已发完（bi>=bend、outstanding==0），
+        #   先判「桶已发完」会 release→cur=-1→continue，回到循环顶又满足同一条件，
+        #   于是 100% CPU 空转、日志一行不出、连接状态也不再检查。
+        #   实测（hongfuyuan 17:00）CPU 26s→90s、日志停在「收到 choke(0)」。
+        if choked and outstanding == 0:
+            if cur >= 0:
+                pfd_bt_release(ctx, curpk, curseq, widkey)
+                cur = -1
+            print("  [w" + str(wid) + "] 被 choke，等 unchoke ← " + pname)
+            var back = false
+            var cw = now_ms()
+            while now_ms() - cw < 25000:
+                if len(fd_wait(fd, 300)) == 0:
+                    continue
+                var mc = pfd_bt_read_msg_ex(fd)
+                if mc["id"] == 1:
+                    back = true
+                    break
+                if mc["id"] == -1:
+                    break
+            if not back:
+                print("  [w" + str(wid) + "] choke 后 25s 未恢复，换 peer " + pname)
                 break
-            var bl = blocks[found]
-            if not pfd_bt_send_req_ex(fd, int(bl[0]), int(bl[1]), int(bl[2])):
-                print("  [w" + str(wid) + "] 发请求失败 " + pname)
-                state.set("w" + str(wid), "done")
-                tcp_close(fd)
-                return
-            outstanding += 1
-            inflight.append(str(int(bl[0])) + ":" + str(int(bl[1])))
-        if outstanding == 0:
-            var dn = 0
-            var di = 0
-            while di < int(ctx["np"]):
-                var dk = "p" + str(di)
-                if state.has(dk) and str(state[dk]) == "ok":
-                    dn += 1
-                di += 1
-            if dn >= int(ctx["np"]):
-                break
-            idle += 1
-            # W59：被 choke 的 slot 要多留一段时间 —— 实测做种者是「轮换 unchoke」的：
-            #   探针直连 119.162.199.123:59239（4418/4418 全量种子）=> 14.6s unchoke，
-            #   给 4 块（65,572 B）后 10s 又 choke。这种 peer 很快会再 unchoke，提前扔掉
-            #   等于把唯数不多的种子丢了；所以 choke 时给 39s 等它回来（130 × 300ms）。
-            var idlelim = 30
-            if choked:
-                idlelim = 130
-            if idle >= idlelim:
-                break
-            sleep(300)
+            choked = false
+            print("  [w" + str(wid) + "] 重新 unchoke ← " + pname)
             continue
-        idle = 0
-        # W59：静默 stall 检测 —— 对端 keep-alive 不停但一个片都不给时，旧代码会永久占着
-        #   slot（读不到 EOF、超时也不触发），一个坏 seed 就能拖死一个槽位。
-        if now_ms() - lastdata > 30000:
-            print("  [w" + str(wid) + "] 30s 无片（对端不给数据），换 peer " + pname)
-            state.set("w" + str(wid), "done")
-            tcp_close(fd)
-            return
+        if cur >= 0 and bi >= bend and outstanding == 0:
+            pfd_bt_release(ctx, curpk, curseq, widkey)
+            cur = -1
+            continue
+        if len(fd_wait(fd, 250)) == 0:
+            if now_ms() - lastdata > 30000:
+                print("  [w" + str(wid) + "] 30s 无数据，换 peer " + pname)
+                break
+            continue
         var mm = pfd_bt_read_msg_ex(fd)
         if mm["id"] == -1:
             print("  [w" + str(wid) + "] 读失败(" + str(mm["status"]) + ")，退出 " + pname)
-            var ii = 0
-            while ii < len(inflight):
-                if claimed.has(inflight[ii]):
-                    var ck = inflight[ii]
-                    if ts.has(ck):
-                        ts.set(ck, 0)
-                ii += 1
-            state.set("w" + str(wid), "done")
-            tcp_close(fd)
-            return
+            break
         if mm["id"] == 20:
             continue
         if mm["id"] == 0:
             choked = true
-            var qi = 0
-            while qi < len(inflight):
-                if ts.has(inflight[qi]):
-                    ts.set(inflight[qi], 0)
-                qi += 1
-            inflight = []
             outstanding = 0
-            print("  [w" + str(wid) + "] 被 choke，悬空请求作废 ← " + pname)
+            inflight = {}
+            if cur >= 0:
+                pfd_bt_release(ctx, curpk, curseq, widkey)
+                cur = -1
+            print("  [w" + str(wid) + "] 收到 choke(0)，悬空请求作废 ← " + pname)
             continue
         if mm["id"] == 1:
             choked = false
             print("  [w" + str(wid) + "] 重新 unchoke ← " + pname)
             continue
+        if mm["id"] == 4:
+            var pl1 = bytes(mm["payload"])
+            if bytes_len(pl1) >= 4:
+                have.set(str(pfd_be32(pl1, 0)), true)
+            continue
         if mm["id"] == 7:
-            lastdata = now_ms()
-            var pay = mm["payload"]
+            var pay = bytes(mm["payload"])
+            if bytes_len(pay) < 8:
+                continue
             var midx = pfd_be32(pay, 0)
             var mbeg = pfd_be32(pay, 4)
             var data = bytes_slice(pay, 8, bytes_len(pay))
+            var dl = bytes_len(data)
             var pk = str(midx)
             var bkey = pk + ":" + str(mbeg)
-            var dup = got.has(bkey)
-            outstanding -= 1
-            var ni = []
-            var dropped = false
-            var ii2 = 0
-            while ii2 < len(inflight):
-                if not dropped and inflight[ii2] == bkey:
-                    dropped = true
-                else:
-                    ni.append(inflight[ii2])
-                ii2 += 1
-            inflight = ni
-            if not dup:
-                var ps2 = midx * piece_length
-                var tp2 = piece_length
-                if ps2 + tp2 > length:
-                    tp2 = length - ps2
-                # W59：不再整片 splice，按 begin 收集块（整片到齐后 pfd_bt_assemble 一次拼装）
+            if outstanding > 0:
+                outstanding -= 1
+            if inflight.has(bkey):
+                inflight.remove(bkey)
+            lastdata = now_ms()
+            myb += dl
+            var ps2 = midx * plen
+            var tp2 = plen
+            if ps2 + tp2 > length:
+                tp2 = length - ps2
+            if not got.has(bkey):
                 if not piecemap.has(pk):
                     piecemap.set(pk, {})
                     piecerecv.set(pk, 0)
                 var pmm = piecemap[pk]
                 if not pmm.has(str(mbeg)):
                     pmm.set(str(mbeg), data)
-                    piecerecv.set(pk, int(piecerecv[pk]) + bytes_len(data))
-                    rbx.set("b", int(rbx["b"]) + bytes_len(data))
+                    piecerecv.set(pk, int(piecerecv[pk]) + dl)
+                    rbx.set("b", int(rbx["b"]) + dl)
                 got.set(bkey, true)
-                if rate > 0:
-                    rl.set("bytes", int(rl["bytes"]) + bytes_len(data))
-                    var target_ms = int(rl["bytes"]) * 1000 / rate
-                    var el = now_ms() - int(rl["start"])
-                    if el < target_ms:
-                        sleep(target_ms - el)
-                if int(piecerecv[pk]) >= tp2 and not verified.has(pk):
-                    var buf = pfd_bt_assemble(piecemap[pk], tp2)
-                    var ph = to_lower(sha1(buf))
-                    var exp = to_lower(bytes_to_hex(bytes_slice(pieces, midx * 20, midx * 20 + 20)))
-                    if ph != exp:
-                        print("  [w" + str(wid) + "] 片 " + pk + " 校验不符（" + str(bytes_len(buf)) + "/" + str(tp2) + " B）")
-                        var rc = 0
-                        if retry.has(pk):
-                            rc = int(retry[pk])
-                        rc += 1
-                        retry.set(pk, rc)
-                        if rc >= 6:
-                            state.set("p" + pk, "err")
-                            state.set("w" + str(wid), "done")
-                            tcp_close(fd)
-                            return
-                        pfd_bt_reset_piece(pk, claimed, got, piecemap, piecerecv)
-                    else:
-                        verified.set(pk, true)
-                        write_bytes(pfd_join(tmpdir, "p" + pk), buf)
+            if int(piecerecv[pk]) >= tp2 and not vf.has(pk):
+                var buf = pfd_bt_assemble(piecemap[pk], tp2)
+                var ph = to_lower(sha1(buf))
+                var exp = to_lower(bytes_to_hex(bytes_slice(pieces, midx * 20, midx * 20 + 20)))
+                if ph != exp:
+                    print("  [w" + str(wid) + "] 片 " + pk + " 校验不符（" + str(bytes_len(buf)) + "/" + str(tp2) + " B）")
+                    var rc = 0
+                    if retry.has(pk):
+                        rc = int(retry[pk])
+                    rc += 1
+                    retry.set(pk, rc)
+                    if piecemap.has(pk):
                         piecemap.remove(pk)
-                        state.set("p" + pk, "ok")
-    state.set("w" + str(wid), "done")
+                    piecerecv.set(pk, 0)
+                    var gk = got.keys()
+                    var gi = 0
+                    while gi < len(gk):
+                        if starts_with(str(gk[gi]), pk + ":"):
+                            got.remove(str(gk[gi]))
+                        gi += 1
+                    pfd_bt_drop_piece(ctx, pk, widkey)
+                    if cur >= 0 and curpk == pk:
+                        cur = -1
+                    if rc >= 6:
+                        print("  [w" + str(wid) + "] 片 " + pk + " 重试超限，标记失败")
+                        state.set("p" + pk, "err")
+                        break
+                else:
+                    vf.set(pk, true)
+                    write_bytes(pfd_join(tmpdir, "p" + pk), buf)
+                    if piecemap.has(pk):
+                        piecemap.remove(pk)
+                    state.set("p" + pk, "ok")
+                    myp += 1
+                    pfd_bt_drop_piece(ctx, pk, widkey)
+    print("  [w" + str(wid) + "] 退出：收 " + str(myb / 1024) + " KB，完成 " + str(myp) + " 片 ← " + pname)
     tcp_close(fd)
+    pfd_bt_worker_exit(ctx, peer, widkey, myb, myp, exhaust)
 
+# ============================================================
+# 编排：K=12 槽位常驻，槽位一空立刻补；心跳 + 无进展看门狗
+# ============================================================
 def pfd_bt_download_blocks(peers, t, out, dir):
-    var piece_length = int(t["piece_length"])
+    var plen = int(t["piece_length"])
     var length = int(t["length"])
-    var npieces = (length + piece_length - 1) // piece_length
+    var npieces = (length + plen - 1) // plen
     var block = 16384
-    var blocks = []
-    var p = 0
-    while p < npieces:
-        var ps2 = p * piece_length
-        var tp2 = piece_length
-        if ps2 + tp2 > length:
-            tp2 = length - ps2
-        var b = 0
-        while b < tp2:
-            var rl = block
-            if b + rl > tp2:
-                rl = tp2 - b
-            blocks.append([p, b, rl])
-            b += rl
-        p += 1
     var ihhex = bytes_to_hex(t["info_hash"])
     var tmpdir = pfd_join(dir, ".pxfd-bt-" + ihhex)
     pfd_mkdirs(tmpdir)
+    # 桶表：piece -> [[bstart,bend,seq], ...]
+    var bk = {}
+    var seqbase = 0
+    var p = 0
+    while p < npieces:
+        var ps = p * plen
+        var tp = plen
+        if ps + tp > length:
+            tp = length - ps
+        var arr = pfd_bt_piece_buckets(tp, block, seqbase)
+        bk.set(str(p), arr)
+        seqbase += len(arr)
+        p += 1
     var claimed = {}
-    var piecebuf = {}
     var piecemap = {}
     var piecerecv = {}
     var verified = {}
@@ -584,13 +564,14 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     rlcur.set("bytes", 0)
     var rbcur = {}
     rbcur.set("b", 0)
+    # ---- 续传：tmpdir 里已存在且 sha1 正确的片直接算完成 ----
     var resumed = 0
     var i = 0
     while i < npieces:
         var pp = pfd_join(tmpdir, "p" + str(i))
         if exists(pp):
-            var ps3 = i * piece_length
-            var tp3 = piece_length
+            var ps3 = i * plen
+            var tp3 = plen
             if ps3 + tp3 > length:
                 tp3 = length - ps3
             var sz = int(file_size(pp))
@@ -611,145 +592,176 @@ def pfd_bt_download_blocks(peers, t, out, dir):
     var steer = PFD_BT_STEAL_MS
     if steer <= 0:
         steer = 5000
+    if steer > 45000:
+        steer = 45000
+    # ---- 候选池：pname → {peer, b, p, f, ru, s}（s: new/hot/done/dead）----
+    var pool = {}
+    var pd = {}
+    var j = 0
+    while j < len(peers):
+        var pe = peers[j]
+        var k = str(pe["ip"]) + ":" + str(pe["port"])
+        if not pool.has(k):
+            var e = {}
+            e.set("peer", pe)
+            e.set("b", 0)
+            e.set("p", 0)
+            e.set("f", 0)
+            e.set("ru", 0)
+            e.set("s", "new")
+            pool.set(k, e)
+            pd.set(k, pe)
+        j += 1
+    print("  [dl] 候选池 " + str(len(pool)) + " 个 peer，槽位 " + str(12) + "，桶 " + str(seqbase) + " 个（每桶 " + str(pfd_bt_bucket_blocks() * block / 1024) + " KB）")
     var ctx = {}
     ctx.set("t", t)
-    ctx.set("blocks", blocks)
-    ctx.set("claimed", claimed)
-    ctx.set("pb", piecebuf)
+    ctx.set("bk", bk)
+    ctx.set("np", npieces)
+    ctx.set("cl", claimed)
     ctx.set("pbm", piecemap)
     ctx.set("pc", piecerecv)
-    ctx.set("rb", rbcur)
     ctx.set("vf", verified)
     ctx.set("st", state)
     ctx.set("td", tmpdir)
     ctx.set("rt", retry)
     ctx.set("ts", ts)
     ctx.set("got", got)
-    ctx.set("rl", rlcur)
-    ctx.set("rate", PFD_BT_RATE)
+    ctx.set("rb", rbcur)
+    ctx.set("pool", pool)
+    ctx.set("pd", pd)
+    ctx.set("run", {})
     ctx.set("steal", steer)
-    ctx.set("np", npieces)
-    # W57：原来只取前 4 个 peer 当 worker，一旦这 4 个都不是做种者（BT 里绝大多数 peer
-    #   只下载不分享），整个下载就永远动不了 —— 实测 4 分钟零字节。
-    #   改成「分批轮换」：每批 4 个，一批里都没人给数据就换下一批，最多 6 批。
-    var K = 6
-    var cur = 0
-    var batch = 0
-    var maxbatch = 10
+    var K = 12
+    var active = {}
+    var run0 = ctx["run"]
+    var tried = 0
+    var w = 0
+    while w < K:
+        var np1 = pfd_bt_next(ctx)
+        if len(np1) > 0:
+            var k1 = str(np1["ip"]) + ":" + str(np1["port"])
+            run0.set(k1, true)
+            active.set("w" + str(w), k1)
+            tried += 1
+            print("  [dl] 槽 w" + str(w) + " ← " + k1)
+            spawn pfd_bt_bucket_worker(np1, ctx, w)
+        w += 1
     var done_all = false
-    while batch < maxbatch and cur < len(peers) and not done_all:
-        batch += 1
-        var w = 0
-        while w < K and cur < len(peers):
-            if state.has("w" + str(w)):
-                state.remove("w" + str(w))
-            spawn pfd_bt_block_worker(peers[cur], ctx, w)
-            cur += 1
-            w += 1
-        var want = w
-        print("  [dl] 第 " + str(batch) + " 批：派 " + str(want) + " 个 peer（累计 " + str(cur) + "/" + str(len(peers)) + "）")
-        # W58：这一层的等待必须自带墙钟截止 + 心跳，不能只靠 worker 自报「我结束了」。
-        #   实测（hongfuyuan）：3 个 worker 快速退出、第 4 个卡在等对端，于是 wdone 永远
-        #   差 1，整批静默挂死 3.5 分钟、零输出、零落盘 —— 「谁死了」完全不可见。
-        var __b0 = now_ms()
-        var __hb = 0
-        var __pg = -1
-        var __lp = now_ms()
-        var __lb = 0
-        while true:
-            var okc = 0
-            var errf = false
-            var i2 = 0
-            while i2 < npieces:
-                var key = "p" + str(i2)
-                if state.has(key):
-                    var v = str(state[key])
-                    if v == "ok":
-                        okc += 1
-                    elif v == "err":
-                        errf = true
-                i2 += 1
-            var wdone = 0
-            var ww = 0
-            while ww < want:
-                if state.has("w" + str(ww)):
-                    wdone += 1
-                ww += 1
-            # W59：槽位补位 —— worker 一退就立刻用下一个候选补上同一个槽位。
-            #   W58 实测：6 个 worker 只有 1 个拿到数据，另 5 个 65s 后退出就永久空转，
-            #   探活通过的 27 个 peer 实际只用到 6 个 —— 这是速率上不去的直接原因。
-            if cur < len(peers) and not done_all:
-                var rr = 0
-                var __refill = 0
-                while rr < want:
-                    if state.has("w" + str(rr)) and cur < len(peers):
-                        state.remove("w" + str(rr))
-                        var __np = peers[cur]
-                        cur += 1
-                        __refill += 1
-                        spawn pfd_bt_block_worker(__np, ctx, rr)
-                        print("  [dl] 补位 w" + str(rr) + " ← " + str(__np["ip"]) + ":" + str(__np["port"]) + "（累计 " + str(cur) + "/" + str(len(peers)) + "）")
-                    rr += 1
-                if __refill > 0:
-                    wdone = 0
-                    ww = 0
-                    while ww < want:
-                        if state.has("w" + str(ww)):
-                            wdone += 1
-                        ww += 1
-            if errf:
-                print("error: BT 块调度下载失败（sha 重试超限）")
-                exit(1)
-            if okc >= npieces:
-                done_all = true
-                break
-            if wdone >= want:
-                break
-            var __el = now_ms() - __b0
-            # 只有「片数在涨」才算有进展 —— 真在下载的批次绝不能被截止时间打断
-            if okc > __pg:
-                __pg = okc
-                __lp = now_ms()
-            if __el - __hb >= 10000:
-                var __nb = int(rbcur["b"])
-                var __kbs = (__nb - __lb) / 10240
-                __lb = __nb
-                __hb = __el
-                # W59：把「离完成最近的那一片」进度打出来 —— 没有它就看不出
-                #   「收了 1.8 MB 但 0 片完成」到底是没数据还是片被切碎了
-                var __mx = 0
-                var __pks = piecerecv.keys()
-                var __qi = 0
-                while __qi < len(__pks):
-                    var __vv = int(piecerecv[str(__pks[__qi])])
-                    if __vv > __mx:
-                        __mx = __vv
-                    __qi += 1
-                print("  [dl] 第 " + str(batch) + " 批 " + str(__el / 1000) + "s：完成 " + str(okc) + "/" + str(npieces) + " 片，worker 存活 " + str(want - wdone) + "/" + str(want) + "，收 " + str(__nb / 1048576) + " MB（近 10s " + str(__kbs) + " KB/s），最大片 " + str(__mx / 1024) + "/" + str(piece_length / 1024) + " KB，已试 " + str(cur) + " 个 peer")
-            if now_ms() - __lp >= 110000:
-                print("  [dl] 第 " + str(batch) + " 批 110s 无进展（worker 存活 " + str(want - wdone) + "），换下一批")
-                break
-            sleep(150)
-    if not done_all:
-        print("error: 已试 " + str(cur) + " 个 peer，仍未能完成下载")
-        exit(1)
-    var filebytes = bytes("")
-    var pi = 0
-    while pi < npieces:
-        filebytes = bytes_concat(filebytes, read_bytes(pfd_join(tmpdir, "p" + str(pi))))
-        pi += 1
-    os_remove_all(tmpdir)
-    if bytes_len(filebytes) != length:
-        print("error: 大小不符 " + str(bytes_len(filebytes)) + "/" + str(length))
-        exit(1)
+    var __pg = -1
+    var __lp = now_ms()
+    var __hb = 0
+    var __b0 = now_ms()
+    var __lb = 0
+    while true:
+        var okc = 0
+        var errf = false
+        var i2 = 0
+        while i2 < npieces:
+            var key2 = "p" + str(i2)
+            if state.has(key2):
+                var v = str(state[key2])
+                if v == "ok":
+                    okc += 1
+                elif v == "err":
+                    errf = true
+            i2 += 1
+        if errf:
+            print("error: BT 块调度下载失败（某片重试超限）")
+            exit(1)
+        if okc >= npieces:
+            done_all = true
+            break
+        # ---- 槽位补位 ----
+        var rr = 0
+        while rr < K:
+            var wk = "w" + str(rr)
+            var wkfree = false
+            if state.has(wk):
+                wkfree = true
+            else:
+                if not active.has(wk):
+                    wkfree = true
+            if wkfree:
+                var oldk = ""
+                if active.has(wk):
+                    oldk = str(active[wk])
+                    active.remove(wk)
+                    var rundo = ctx["run"]
+                    if rundo.has(oldk):
+                        rundo.remove(oldk)
+                if state.has(wk):
+                    state.remove(wk)
+                var np2 = pfd_bt_next(ctx)
+                if len(np2) > 0:
+                    var k2 = str(np2["ip"]) + ":" + str(np2["port"])
+                    var run2 = ctx["run"]
+                    run2.set(k2, true)
+                    active.set(wk, k2)
+                    tried += 1
+                    print("  [dl] 补位 w" + str(rr) + " ← " + k2 + "（已试 " + str(tried) + " 个 peer）")
+                    spawn pfd_bt_bucket_worker(np2, ctx, rr)
+            rr += 1
+        var live = 0
+        var ai = 0
+        while ai < K:
+            if active.has("w" + str(ai)):
+                live += 1
+            ai += 1
+        if live == 0:
+            print("error: 已试 " + str(tried) + " 个 peer，仍未能完成下载（" + str(okc) + "/" + str(npieces) + " 片）")
+            exit(1)
+        var el = now_ms() - __b0
+        if okc > __pg:
+            __pg = okc
+            __lp = now_ms()
+        if el - __hb >= 10000:
+            var nb2 = int(rbcur["b"])
+            var kbs = (nb2 - __lb) / 10240
+            __lb = nb2
+            __hb = el
+            var mx = 0
+            var pks = piecerecv.keys()
+            var qi = 0
+            while qi < len(pks):
+                var vv = int(piecerecv[str(pks[qi])])
+                if vv > mx:
+                    mx = vv
+                qi += 1
+            var rest = 0
+            var rk = pool.keys()
+            var ri = 0
+            while ri < len(rk):
+                var ev = pool[str(rk[ri])]
+                if str(ev["s"]) == "new":
+                    rest += 1
+                ri += 1
+            print("  [dl] " + str(el / 1000) + "s：完成 " + str(okc) + "/" + str(npieces) + " 片，活跃 " + str(live) + "/" + str(K) + "，收 " + str(nb2 / 1048576) + " MB（近 10s " + str(kbs) + " KB/s），最大片 " + str(mx / 1024) + "/" + str(plen / 1024) + " KB，已试 " + str(tried) + "，未试 " + str(rest))
+        if now_ms() - __lp >= 420000:
+            print("error: 420s 无新片完成（完成 " + str(okc) + "/" + str(npieces) + "），放弃")
+            exit(1)
+        sleep(150)
+    # ---- 落盘：按片顺序流式追加（不再把整个文件读进内存）----
+    #   为什么用 append_file + bytes_to_str：PuXian 的 append_file 只吃字符串，
+    #   直接传 bytes 会被序列化成 "<bytes N>" 文本写进文件（实测：3 字节写成 9 字节）。
+    #   bytes_to_str / append_file 这一对做过 0–255 全字节往返校验：1024 字节原样落盘、
+    #   sha256 一致。这条属 PuXian 能力缺口（缺 write_bytes_at / append_bytes），已转东月。
     var name = out
     if name == "":
         name = pfd_sanitize(str(t["name"]))
     var target = pfd_join(dir, name)
     if t["is_single"]:
-        write_bytes(target, filebytes)
-        var summ = "saved " + target + " (" + str(bytes_len(filebytes)) + " bytes, "
-        print(summ + str(npieces) + " pieces/" + str(K) + " peers block-sched, sha1 ok)")
+        write_bytes(target, bytes(""))
+        var pi = 0
+        while pi < npieces:
+            append_file(target, bytes_to_str(read_bytes(pfd_join(tmpdir, "p" + str(pi)))))
+            pi += 1
+        var got_sz = 0
+        if exists(target):
+            got_sz = int(file_size(target))
+        if got_sz != length:
+            print("error: 大小不符 " + str(got_sz) + "/" + str(length))
+            exit(1)
+        print("saved " + target + " (" + str(got_sz) + " bytes, " + str(npieces) + " pieces/" + str(K) + " slots, sha1 ok)")
     else:
         var base = pfd_join(dir, pfd_sanitize(str(t["name"])))
         var files = t["files"]
@@ -770,12 +782,46 @@ def pfd_bt_download_blocks(peers, t, out, dir):
             var fpath = pfd_join(base, rel)
             pfd_mkdirs(pfd_dirname(fpath))
             var flen = int(fe["length"])
-            write_bytes(fpath, bytes_slice(filebytes, fo, fo + flen))
+            write_bytes(fpath, bytes(""))
+            var pp2 = fo // plen
+            while pp2 * plen < fo + flen and pp2 < npieces:
+                var pfirst = pp2 * plen
+                var pbuf = read_bytes(pfd_join(tmpdir, "p" + str(pp2)))
+                var a0 = fo - pfirst
+                if a0 < 0:
+                    a0 = 0
+                var b0 = fo + flen - pfirst
+                if b0 > bytes_len(pbuf):
+                    b0 = bytes_len(pbuf)
+                if b0 > a0:
+                    append_file(fpath, bytes_to_str(bytes_slice(pbuf, a0, b0)))
+                pp2 += 1
             fo = fo + flen
             print("  wrote " + fpath + " (" + str(flen) + " bytes)")
             fi += 1
-        var msum = "saved " + base + " (" + str(len(files)) + " files, "
-        print(msum + str(bytes_len(filebytes)) + " bytes, sha1 ok)")
-    if len(PFD_BT_PEX_PEERS) > 0:
-        print("PEX peers learned: " + str(len(PFD_BT_PEX_PEERS)))
+        print("saved " + base + " (" + str(len(files)) + " files, sha1 ok)")
+    os_remove_all(tmpdir)
 
+def pfd_tcp_set_timeout(fd, ms):
+    var o = {}
+    o.set("read_timeout_ms", ms)
+    o.set("nodelay", true)
+    tcp_opt(fd, o)
+
+def pfd_readn_ex(fd, n):
+    # 与 bt_transport.pfd_readn_budget 同一实现：轮询可读，不靠 SO_RCVTIMEO
+    return pfd_readn_budget(fd, n, PFD_BT_TIMEOUT)
+
+def pfd_bt_read_msg_ex(fd):
+    var lr = pfd_readn_ex(fd, 4)
+    if str(lr["status"]) != "ok":
+        return {"id": -1, "payload": bytes(""), "status": str(lr["status"])}
+    var lb = bytes(lr["data"])
+    var ln = pfd_be32(lb, 0)
+    if ln == 0:
+        return {"id": -2, "payload": bytes(""), "status": "ok"}
+    var br = pfd_readn_ex(fd, ln)
+    if str(br["status"]) != "ok":
+        return {"id": -1, "payload": bytes(""), "status": str(br["status"])}
+    var body = bytes(br["data"])
+    return {"id": bytes_get(body, 0), "payload": bytes_slice(body, 1, ln), "status": "ok"}

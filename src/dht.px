@@ -203,7 +203,13 @@ def pfd_dht_lookup(ih):
     pfd_dht_ensure_id()
     var seeds = PFD_BT_NODES
     if len(seeds) == 0:
-        seeds = ["dht.transmissionbt.com:6881",
+        # W60：DNS 投毒会让 router.bittorrent.com 解析到 31.13.85.34 / 203.111.254.117 这类
+        #   无关地址（真机实测：KRPC ping 全无回应），整条 DHT 引导因此为空 ⇒ magnet 只能靠
+        #   tracker。这里把「已验证 KRPC 有回应」的三个节点用 IP 写在最前面（2026-12-05 实测
+        #   ping 回包正常），域名放后面做补充。
+        seeds = ["87.98.162.88:6881", "212.129.33.59:6881",
+            "185.157.221.247:25401",
+            "dht.transmissionbt.com:6881",
             "router.bittorrent.com:6881", "router.utorrent.com:6881",
             "dht.libtorrent.org:25401"]
     var si = 0
