@@ -15,10 +15,10 @@
 | HTTP | HTTP/1.1、Custom Header | ✓ |
 | | HTTP/2、HTTP/3 | aria2 也无；pxfd 有 builtin H3（aarch64 缺库 PX-006），非 aria2 差距 |
 | | 代理（http/https/ftp/all_proxy 环境变量）、代理鉴权 | ~（`--proxy` 已接入自研流式；env 代理✗、代理鉴权✗） |
-| | gzip/deflate 解码 | ✗（流式 `Accept-Encoding: identity`；整段路径依赖 builtin） |
+| | gzip/deflate 解码 | ✓（自研客户端 gzip_uncompress/zlib_uncompress 解码）（流式 `Accept-Encoding: identity`；整段路径依赖 builtin） |
 | | chunked 传输 | ✓（自研流式支持 chunked 解码） |
 | | Cookie 文件加载/保存（Netscape 等）、netrc、HTTP BASIC | ✓（`--cookie`/`--load-cookies`/`--save-cookies`(Netscape) + `--netrc`/`--netrc-file` + `--http-user`/`--http-passwd`） |
-| | 持久连接 keep-alive | ✗（自研流式用 `Connection: close`） |
+| | 持久连接 keep-alive | ✓（自研 pfd_http_get2 按 host:port 池化复用）（自研流式用 `Connection: close`） |
 | | HTTPS 自定义 CA / 客户端证书 | ✗ |
 | | FTP/SFTP over HTTP Proxy、FTP 续传 | ✗ |
 | 限速 | 下载限速 | ✓（BT `--max-rate`；HTTP `max-overall-download-limit`） |

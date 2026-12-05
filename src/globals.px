@@ -44,6 +44,7 @@ PFD_GLOBAL_OPTS.set("continue", "true")
 var PFD_RL_LAST = 0
 var PFD_RL_TOK = 0.0
 var PFD_PROXY = ""
+var PFD_HTTP_POOL = {}
 var PFD_COOKIE_JAR = {}
 var PFD_NETRC = {}
 var PFD_BT_SEED_RATE = 0

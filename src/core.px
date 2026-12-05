@@ -368,6 +368,156 @@ def pfd_save_cookies(path):
         out = out + ".localhost\tTRUE\t/\tFALSE\t0\t" + str(nm) + "\t" + vl + "\n"
     write_file(path, out)
 
+def pfd_http_decompress(body, ce):
+    var e = to_lower(str(ce))
+    var bb = bytes(body)
+    if pfd_find(e, "gzip") >= 0:
+        var g = null
+        try:
+            g = gzip_uncompress(bb)
+        catch eg:
+            g = null
+        if g != null:
+            return bytes(g)
+        return bb
+    if pfd_find(e, "deflate") >= 0:
+        var z = null
+        try:
+            z = zlib_uncompress(bb)
+        catch ez:
+            z = null
+        if z != null:
+            return bytes(z)
+        return bb
+    return bb
+
+# keep-alive + gzip/deflate 的自研整段 GET。连接按 host:port 池化复用；
+# http_request 内置不支持代理也无法复用连接，本函数是将来 HTTP 走代理的基础。
+def pfd_http_get2(url):
+    var u = pfd_http_url_parts(url)
+    if str(u["scheme"]) != "http":
+        var rr0 = http_request(url, "GET", null, PFD_HDRS, PFD_OPTS)
+        return {"ok": true, "status": int(rr0["status"]), "body": bytes(rr0["body"])}
+    var host = str(u["host"])
+    var port = int(u["port"])
+    var key = host + ":" + str(port)
+    var fd = -1
+    var from_pool = false
+    if PFD_HTTP_POOL.has(key):
+        fd = int(PFD_HTTP_POOL[key])
+        PFD_HTTP_POOL.remove(key)
+        from_pool = true
+    if fd < 0:
+        fd = tcp_connect(host, port)
+    pfd_tcp_set_timeout(fd, 30000)
+    var req = "GET " + str(u["path"]) + " HTTP/1.1\r\n"
+    req = req + "Host: " + host + "\r\n"
+    req = req + "Connection: keep-alive\r\n"
+    req = req + "Accept-Encoding: gzip, deflate\r\n"
+    for k in PFD_HDRS.keys():
+        var kl = to_lower(str(k))
+        if kl != "host" and kl != "connection" and kl != "accept-encoding" and kl != "range":
+            req = req + str(k) + ": " + str(PFD_HDRS[k]) + "\r\n"
+    req = req + "\r\n"
+    tcp_send(fd, req)
+    var header = ""
+    var okh = true
+    while true:
+        var ch = tcp_recv(fd, 1)
+        if len(ch) == 0:
+            okh = false
+            break
+        header = header + ch
+        var hn = len(header)
+        if hn >= 4 and header[hn - 4:hn] == "\r\n\r\n":
+            break
+    if not okh:
+        tcp_close(fd)
+        if from_pool:
+            return pfd_http_get2(url)
+        return {"ok": false, "status": 0, "body": bytes("")}
+    var sp1 = pfd_find(header, " ")
+    var code = 0
+    if sp1 >= 0:
+        var rr = header[sp1 + 1:len(header)]
+        var sp2 = pfd_find(rr, " ")
+        var cs = rr
+        if sp2 >= 0:
+            cs = rr[0:sp2]
+        code = int(cs)
+    var hl = to_lower(header)
+    var keep = true
+    if pfd_find(hl, "connection: close") >= 0:
+        keep = false
+    var ce = ""
+    var clen = -1
+    var lines = split(header, "\r\n")
+    for ln in lines:
+        var ll = to_lower(ln)
+        if starts_with(ll, "content-encoding:"):
+            ce = pfd_trim(ln[17:len(ln)])
+        if starts_with(ll, "content-length:"):
+            clen = int(pfd_trim(ln[15:len(ln)]))
+    var is_chunked = false
+    if pfd_find(hl, "transfer-encoding:") >= 0 and pfd_find(hl, "chunked") >= 0:
+        is_chunked = true
+    if not is_chunked and clen < 0:
+        keep = false
+    var body = bytes("")
+    if is_chunked:
+        var cdone = false
+        while not cdone:
+            var szline = pfd_http_readline(fd)
+            var sz = pfd_hexsize(szline)
+            if sz == 0:
+                while true:
+                    var tr = pfd_http_readline(fd)
+                    if pfd_trim(tr) == "":
+                        break
+                cdone = true
+            else:
+                var rem = sz
+                while rem > 0:
+                    var rl = 65536
+                    if rem < rl:
+                        rl = rem
+                    var cc = tcp_recv(fd, rl)
+                    if len(cc) == 0:
+                        keep = false
+                        cdone = true
+                        break
+                    body = bytes_concat(body, bytes(cc))
+                    rem = rem - bytes_len(bytes(cc))
+                if not keep:
+                    cdone = true
+                else:
+                    pfd_http_readline(fd)
+    else:
+        if clen < 0:
+            while true:
+                var ce4 = tcp_recv(fd, 65536)
+                if len(ce4) == 0:
+                    break
+                body = bytes_concat(body, bytes(ce4))
+            keep = false
+        else:
+            while bytes_len(body) < clen:
+                var rr2 = clen - bytes_len(body)
+                var rl2 = 65536
+                if rr2 < rl2:
+                    rl2 = rr2
+                var cc2 = tcp_recv(fd, rl2)
+                if len(cc2) == 0:
+                    keep = false
+                    break
+                body = bytes_concat(body, bytes(cc2))
+    if keep:
+        PFD_HTTP_POOL.set(key, fd)
+    else:
+        tcp_close(fd)
+    var dec = pfd_http_decompress(body, ce)
+    return {"ok": true, "status": code, "body": dec}
+
 def pfd_http_stream_range(url, start, end, path, tomillis):
     var u = pfd_http_url_parts(url)
     if str(u["scheme"]) != "http":
@@ -640,7 +790,7 @@ def pfd_cmd_get(url, out_path, dir, conns, min_split, ck_algo, ck_hex):
             exit(1)
         print("saved " + path + " (" + str(file_size(path)) + " bytes, " + str(conns) + " conns)")
     else:
-        var r = http_request(url, "GET", null, PFD_HDRS, PFD_OPTS)
+        var r = pfd_http_get2(url)
         var st = int(r["status"])
         if st < 200 or st >= 300:
             print("error: HTTP " + str(st))
