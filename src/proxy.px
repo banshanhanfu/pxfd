@@ -75,17 +75,82 @@ def pfd_http_connect(fd, host, port):
     return false
 
 # 经代理建立到 host:port 的隧道，返回已连通 fd；失败/不支持返回 -1（调用方回退直连）
+def pfd_socks5_rd(fd, n):
+    var r = pfd_readn_safe(fd, n)
+    if str(r["status"]) != "ok":
+        return bytes("")
+    return bytes(r["data"])
+
+# SOCKS5 CONNECT（RFC1928 + RFC1929 用户口令认证）。用协程安全原语收发二进制。
+def pfd_socks5_connect(fd, host, port, user, passw):
+    var use_auth = (str(user) != "")
+    var greet = bytes("")
+    if use_auth:
+        greet = bytes_concat(int_to_bytes(5, 1), int_to_bytes(2, 1))
+        greet = bytes_concat(greet, int_to_bytes(0, 1))
+        greet = bytes_concat(greet, int_to_bytes(2, 1))
+    else:
+        greet = bytes_concat(int_to_bytes(5, 1), int_to_bytes(1, 1))
+        greet = bytes_concat(greet, int_to_bytes(0, 1))
+    if not pfd_send_all_ex(fd, greet):
+        return false
+    var r1 = pfd_socks5_rd(fd, 2)
+    if bytes_len(r1) < 2 or bytes_get(r1, 0) != 5:
+        return false
+    var method = bytes_get(r1, 1)
+    if method == 2:
+        var ub = bytes(str(user))
+        var pb = bytes(str(passw))
+        var au = bytes_concat(int_to_bytes(1, 1), int_to_bytes(bytes_len(ub), 1))
+        au = bytes_concat(au, ub)
+        au = bytes_concat(au, int_to_bytes(bytes_len(pb), 1))
+        au = bytes_concat(au, pb)
+        if not pfd_send_all_ex(fd, au):
+            return false
+        var r2 = pfd_socks5_rd(fd, 2)
+        if bytes_len(r2) < 2 or bytes_get(r2, 1) != 0:
+            return false
+    elif method != 0:
+        return false
+    var hb = bytes(str(host))
+    var cq = bytes_concat(int_to_bytes(5, 1), int_to_bytes(1, 1))
+    cq = bytes_concat(cq, int_to_bytes(0, 1))
+    cq = bytes_concat(cq, int_to_bytes(3, 1))
+    cq = bytes_concat(cq, int_to_bytes(bytes_len(hb), 1))
+    cq = bytes_concat(cq, hb)
+    cq = bytes_concat(cq, int_to_bytes(int(port) // 256, 1))
+    cq = bytes_concat(cq, int_to_bytes(int(port) % 256, 1))
+    if not pfd_send_all_ex(fd, cq):
+        return false
+    var r3 = pfd_socks5_rd(fd, 4)
+    if bytes_len(r3) < 4 or bytes_get(r3, 0) != 5 or bytes_get(r3, 1) != 0:
+        return false
+    var atyp = bytes_get(r3, 3)
+    if atyp == 1:
+        pfd_socks5_rd(fd, 6)
+    elif atyp == 4:
+        pfd_socks5_rd(fd, 18)
+    elif atyp == 3:
+        var lb = pfd_socks5_rd(fd, 1)
+        if bytes_len(lb) < 1:
+            return false
+        pfd_socks5_rd(fd, bytes_get(lb, 0) + 2)
+    return true
+
+# 经代理建立到 host:port 的隧道，返回已连通 fd；失败返回 -1（调用方回退直连）
 def pfd_proxy_open(host, port):
     var pc = pfd_proxy_parse(PFD_PROXY_ALL)
-    if str(pc["scheme"]) == "socks5":
-        print("warn: socks5 代理 v1 暂不支持，回退直连")
-        return -1
     var fd = -1
     try:
         fd = tcp_connect(str(pc["host"]), int(pc["port"]))
     catch ec:
         return -1
-    if pfd_http_connect(fd, host, port):
+    var okc = false
+    if str(pc["scheme"]) == "socks5":
+        okc = pfd_socks5_connect(fd, host, port, str(pc["user"]), str(pc["pass"]))
+    else:
+        okc = pfd_http_connect(fd, host, port)
+    if okc:
         return fd
     tcp_close(fd)
     return -1

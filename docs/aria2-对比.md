@@ -14,7 +14,7 @@
 | | 多源/多协议**同时**下载同一文件并回传 swarm | ✗（仅 Metalink 多 HTTP 镜像换源） |
 | HTTP | HTTP/1.1、Custom Header | ✓ |
 | | HTTP/2、HTTP/3 | aria2 也无；pxfd 有 builtin H3（aarch64 缺库 PX-006），非 aria2 差距 |
-| | 代理（HTTP/HTTPS CONNECT；智能选路 info→代理 / data→直连） | ~（v1 支持 HTTP 代理 CONNECT 隧道 + 智能选路；socks5、UDP(DHT/UDP-tracker) 代理待补） |
+| | 代理（HTTP CONNECT + SOCKS5 CONNECT；智能 info→代理 / data→直连） | ~（TCP 支持 HTTP CONNECT 与 SOCKS5 CONNECT + 智能选路；UDP(DHT/UDP-tracker) 的 SOCKS5 UDP ASSOCIATE 待补） |
 | | gzip/deflate 解码 | ✓（自研客户端 gzip_uncompress/zlib_uncompress 解码）（流式 `Accept-Encoding: identity`；整段路径依赖 builtin） |
 | | chunked 传输 | ✓（自研流式支持 chunked 解码） |
 | | Cookie 文件加载/保存（Netscape 等）、netrc、HTTP BASIC | ✓（`--cookie`/`--load-cookies`/`--save-cookies`(Netscape) + `--netrc`/`--netrc-file` + `--http-user`/`--http-passwd`） |
