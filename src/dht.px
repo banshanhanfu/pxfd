@@ -20,7 +20,7 @@ def pfd_krpc(ip, port, qname, qargs):
     q.set("a", qargs)
     var __sent = true
     try:
-        udp_send(sock, ip, port, pfd_bt_enc(q))
+        pfd_udp_xchg_send(sock, ip, port, pfd_bt_enc(q))
     catch e:
         __sent = false
     if not __sent:
@@ -30,13 +30,13 @@ def pfd_krpc(ip, port, qname, qargs):
     if len(__ready) == 0:
         udp_close(sock)
         return {}
-    var resp = udp_recv(sock, 1500)
+    var __rdata = pfd_udp_xchg_recv(sock, 1500)
     udp_close(sock)
-    if resp == null:
+    if __rdata == null:
         return {}
     var __out = {}
     try:
-        var __r = pfd_bt_dec(bytes(resp["data"]), 0)[0]
+        var __r = pfd_bt_dec(bytes(__rdata), 0)[0]
         if type(__r) == "dict" and __r.has("r"):
             __out = __r["r"]
     catch e:

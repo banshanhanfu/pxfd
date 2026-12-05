@@ -1,6 +1,10 @@
 # proxy.px —— 代理与智能选路（v1：HTTP 代理 CONNECT 隧道 + 智能策略 info→代理、data→直连）
 # 说明：v1 支持 http 代理（CONNECT 隧道）；socks5 / UDP(DHT/UDP-tracker) 代理为后续。
 
+var PFD_UDP_TFD = -1
+var PFD_UDP_RELAY_HOST = ""
+var PFD_UDP_RELAY_PORT = 0
+
 def pfd_proxy_parse(url):
     var u = str(url)
     var scheme = "http"
@@ -154,3 +158,145 @@ def pfd_proxy_open(host, port):
         return fd
     tcp_close(fd)
     return -1
+
+
+# ============ SOCKS5 UDP ASSOCIATE（让 DHT / UDP-tracker 走代理）============
+# 只对 socks5 生效（http 代理不支持 UDP）。
+def pfd_udp_proxy_on():
+    if PFD_PROXY_ALL == "":
+        return false
+    var pc = pfd_proxy_parse(PFD_PROXY_ALL)
+    return str(pc["scheme"]) == "socks5"
+
+# 建立/复用 UDP ASSOCIATE。返回 {ok, host, port}；保持 TCP 控制连接(fd)存活。
+def pfd_socks5_udp_assoc():
+    if PFD_UDP_TFD >= 0:
+        return {"ok": true, "host": PFD_UDP_RELAY_HOST, "port": PFD_UDP_RELAY_PORT}
+    var pc = pfd_proxy_parse(PFD_PROXY_ALL)
+    var fd = -1
+    try:
+        fd = tcp_connect(str(pc["host"]), int(pc["port"]))
+    catch ec:
+        return {"ok": false, "host": "", "port": 0}
+    var use_auth = (str(pc["user"]) != "")
+    var greet = bytes("")
+    if use_auth:
+        greet = bytes_concat(int_to_bytes(5, 1), int_to_bytes(2, 1))
+        greet = bytes_concat(greet, int_to_bytes(0, 1))
+        greet = bytes_concat(greet, int_to_bytes(2, 1))
+    else:
+        greet = bytes_concat(int_to_bytes(5, 1), int_to_bytes(1, 1))
+        greet = bytes_concat(greet, int_to_bytes(0, 1))
+    if not pfd_send_all_ex(fd, greet):
+        tcp_close(fd)
+        return {"ok": false, "host": "", "port": 0}
+    var r1 = pfd_socks5_rd(fd, 2)
+    if bytes_len(r1) < 2 or bytes_get(r1, 0) != 5:
+        tcp_close(fd)
+        return {"ok": false, "host": "", "port": 0}
+    var method = bytes_get(r1, 1)
+    if method == 2:
+        var ub = bytes(str(pc["user"]))
+        var pb = bytes(str(pc["pass"]))
+        var au = bytes_concat(int_to_bytes(1, 1), int_to_bytes(bytes_len(ub), 1))
+        au = bytes_concat(au, ub)
+        au = bytes_concat(au, int_to_bytes(bytes_len(pb), 1))
+        au = bytes_concat(au, pb)
+        if not pfd_send_all_ex(fd, au):
+            tcp_close(fd)
+            return {"ok": false, "host": "", "port": 0}
+        var r2 = pfd_socks5_rd(fd, 2)
+        if bytes_len(r2) < 2 or bytes_get(r2, 1) != 0:
+            tcp_close(fd)
+            return {"ok": false, "host": "", "port": 0}
+    elif method != 0:
+        tcp_close(fd)
+        return {"ok": false, "host": "", "port": 0}
+    # UDP ASSOCIATE 请求：VER5 CMD3 RSV0 ATYP1 0.0.0.0:0
+    var cq = bytes_concat(int_to_bytes(5, 1), int_to_bytes(3, 1))
+    cq = bytes_concat(cq, int_to_bytes(0, 1))
+    cq = bytes_concat(cq, int_to_bytes(1, 1))
+    var zi = 0
+    while zi < 6:
+        cq = bytes_concat(cq, int_to_bytes(0, 1))
+        zi += 1
+    if not pfd_send_all_ex(fd, cq):
+        tcp_close(fd)
+        return {"ok": false, "host": "", "port": 0}
+    var r3 = pfd_socks5_rd(fd, 4)
+    if bytes_len(r3) < 4 or bytes_get(r3, 0) != 5 or bytes_get(r3, 1) != 0:
+        tcp_close(fd)
+        return {"ok": false, "host": "", "port": 0}
+    var atyp = bytes_get(r3, 3)
+    var rhost = ""
+    if atyp == 1:
+        var ab = pfd_socks5_rd(fd, 4)
+        if bytes_len(ab) < 4:
+            tcp_close(fd)
+            return {"ok": false, "host": "", "port": 0}
+        rhost = str(bytes_get(ab, 0)) + "." + str(bytes_get(ab, 1)) + "." + str(bytes_get(ab, 2)) + "." + str(bytes_get(ab, 3))
+    elif atyp == 3:
+        var lb = pfd_socks5_rd(fd, 1)
+        if bytes_len(lb) < 1:
+            tcp_close(fd)
+            return {"ok": false, "host": "", "port": 0}
+        var ll = bytes_get(lb, 0)
+        rhost = bytes_to_str(pfd_socks5_rd(fd, ll))
+    else:
+        tcp_close(fd)
+        return {"ok": false, "host": "", "port": 0}
+    var pbb = pfd_socks5_rd(fd, 2)
+    if bytes_len(pbb) < 2:
+        tcp_close(fd)
+        return {"ok": false, "host": "", "port": 0}
+    var rport = bytes_get(pbb, 0) * 256 + bytes_get(pbb, 1)
+    if rhost == "0.0.0.0" or rhost == "":
+        rhost = str(pc["host"])
+    PFD_UDP_TFD = fd
+    PFD_UDP_RELAY_HOST = rhost
+    PFD_UDP_RELAY_PORT = rport
+    return {"ok": true, "host": rhost, "port": rport}
+
+# 发一条 UDP 数据报：代理开启则封装 SOCKS5 UDP 头发到 relay，否则直发目标
+def pfd_udp_xchg_send(sock, dst_host, dst_port, data):
+    if pfd_udp_proxy_on():
+        var a = pfd_socks5_udp_assoc()
+        if not a["ok"]:
+            return false
+        var hdr = bytes_concat(int_to_bytes(0, 1), int_to_bytes(0, 1))
+        hdr = bytes_concat(hdr, int_to_bytes(0, 1))
+        var hb = bytes(str(dst_host))
+        hdr = bytes_concat(hdr, int_to_bytes(3, 1))
+        hdr = bytes_concat(hdr, int_to_bytes(bytes_len(hb), 1))
+        hdr = bytes_concat(hdr, hb)
+        hdr = bytes_concat(hdr, int_to_bytes(int(dst_port) // 256, 1))
+        hdr = bytes_concat(hdr, int_to_bytes(int(dst_port) % 256, 1))
+        udp_send(sock, str(a["host"]), int(a["port"]), bytes_concat(hdr, bytes(data)))
+        return true
+    udp_send(sock, dst_host, dst_port, data)
+    return true
+
+# 收一条 UDP 数据报：代理开启则从 relay 收并剥头，否则直收
+def pfd_udp_xchg_recv(sock, maxlen):
+    if pfd_udp_proxy_on():
+        var r = udp_recv(sock, maxlen + 64)
+        if r == null:
+            return null
+        var d = bytes(r["data"])
+        if bytes_len(d) < 10:
+            return null
+        var atyp = bytes_get(d, 3)
+        var off = 8
+        if atyp == 3:
+            off = 5 + bytes_get(d, 4)
+        elif atyp == 4:
+            off = 20
+        elif atyp != 1:
+            return null
+        if off + 2 > bytes_len(d):
+            return null
+        return bytes_slice(d, off + 2, bytes_len(d))
+    var r2 = udp_recv(sock, maxlen)
+    if r2 == null:
+        return null
+    return bytes(r2["data"])

@@ -242,7 +242,7 @@ def pfd_udp_tracker(url, ih, pid, leftp):
     #   漏了本处）。必须先 fd_wait 到可读，未就绪就放弃该 tracker。
     var __s1 = true
     try:
-        udp_send(sock, host, port, cq)
+        pfd_udp_xchg_send(sock, host, port, cq)
     catch e1:
         __s1 = false
     if not __s1:
@@ -251,11 +251,10 @@ def pfd_udp_tracker(url, ih, pid, leftp):
     if len(fd_wait(sock, 2500)) == 0:
         udp_close(sock)
         return []
-    var r1 = udp_recv(sock, 1500)
-    if r1 == null:
+    var d1 = pfd_udp_xchg_recv(sock, 1500)
+    if d1 == null:
         udp_close(sock)
         return []
-    var d1 = bytes(r1["data"])
     if bytes_len(d1) < 16:
         udp_close(sock)
         return []
@@ -276,16 +275,15 @@ def pfd_udp_tracker(url, ih, pid, leftp):
     aq = bytes_concat(aq, int_to_bytes(random_int(60000), 4))
     aq = bytes_concat(aq, int_to_bytes(200, 4))
     aq = bytes_concat(aq, int_to_bytes(6881, 2))
-    udp_send(sock, host, port, aq)
+    pfd_udp_xchg_send(sock, host, port, aq)
     # W57：同上，第二次收包也必须先 fd_wait（否则 announce 包丢失时永久阻塞）
     if len(fd_wait(sock, 2500)) == 0:
         udp_close(sock)
         return []
-    var r2 = udp_recv(sock, 1500)
+    var d2 = pfd_udp_xchg_recv(sock, 1500)
     udp_close(sock)
-    if r2 == null:
+    if d2 == null:
         return []
-    var d2 = bytes(r2["data"])
     # 校验 announce 响应 action==1（4 字节大端）。action==3 是 tracker 返回的错误响应，
     # 直接丢弃，避免把错误字符串误当 peer 解析（真机实测：部分 tracker 对未知种子回 action=3）。
     var act2 = -1
