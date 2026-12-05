@@ -1,0 +1,91 @@
+# proxy.px —— 代理与智能选路（v1：HTTP 代理 CONNECT 隧道 + 智能策略 info→代理、data→直连）
+# 说明：v1 支持 http 代理（CONNECT 隧道）；socks5 / UDP(DHT/UDP-tracker) 代理为后续。
+
+def pfd_proxy_parse(url):
+    var u = str(url)
+    var scheme = "http"
+    var rest = u
+    var pp = pfd_find(u, "://")
+    if pp > 0:
+        scheme = to_lower(u[0:pp])
+        rest = u[pp + 3:len(u)]
+    var user = ""
+    var passw = ""
+    var at = pfd_find(rest, "@")
+    if at > 0:
+        var cred = rest[0:at]
+        rest = rest[at + 1:len(rest)]
+        var cc = pfd_find(cred, ":")
+        if cc >= 0:
+            user = cred[0:cc]
+            passw = cred[cc + 1:len(cred)]
+        else:
+            user = cred
+    var host = rest
+    var port = 0
+    var cp = pfd_find(host, ":")
+    if cp > 0:
+        port = int(host[cp + 1:len(host)])
+        host = host[0:cp]
+    if port <= 0:
+        if scheme == "socks5":
+            port = 1080
+        else:
+            port = 8080
+    return {"scheme": scheme, "host": host, "port": port, "user": user, "pass": passw}
+
+# 智能选路：无代理→不代理；命中 no-proxy→不代理；smart 关→一律代理；
+#          purpose=data(分块/分段下载)→直连；purpose=info(探活/元数据/tracker取peer/playlist)→代理。
+def pfd_proxy_should_use(host, purpose):
+    if PFD_PROXY_ALL == "":
+        return false
+    if PFD_NO_PROXY != "":
+        var h = to_lower(str(host))
+        var parts = split(to_lower(str(PFD_NO_PROXY)), ",")
+        var i = 0
+        while i < len(parts):
+            var d = pfd_trim(parts[i])
+            if d != "" and pfd_find(h, d) >= 0:
+                return false
+            i += 1
+    if not PFD_SMART_PROXY:
+        return true
+    if str(purpose) == "data":
+        return false
+    return true
+
+# 在已连到代理的 fd 上完成 HTTP CONNECT 隧道（主协程；tcp_send/tcp_recv 会抛错，上层 try 兜）
+def pfd_http_connect(fd, host, port):
+    var hp = str(host) + ":" + str(port)
+    var req = "CONNECT " + hp + " HTTP/1.1\r\nHost: " + hp + "\r\n\r\n"
+    tcp_send(fd, req)
+    var buf = ""
+    while true:
+        var ch = tcp_recv(fd, 1)
+        if len(ch) == 0:
+            return false
+        buf = buf + ch
+        var bn = len(buf)
+        if bn >= 4 and buf[bn - 4:bn] == "\r\n\r\n":
+            break
+        if bn > 8000:
+            return false
+    if pfd_find(buf, " 200") >= 0:
+        return true
+    return false
+
+# 经代理建立到 host:port 的隧道，返回已连通 fd；失败/不支持返回 -1（调用方回退直连）
+def pfd_proxy_open(host, port):
+    var pc = pfd_proxy_parse(PFD_PROXY_ALL)
+    if str(pc["scheme"]) == "socks5":
+        print("warn: socks5 代理 v1 暂不支持，回退直连")
+        return -1
+    var fd = -1
+    try:
+        fd = tcp_connect(str(pc["host"]), int(pc["port"]))
+    catch ec:
+        return -1
+    if pfd_http_connect(fd, host, port):
+        return fd
+    tcp_close(fd)
+    return -1

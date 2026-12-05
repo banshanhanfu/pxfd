@@ -1,5 +1,6 @@
 import "globals.px"
 import "core.px"
+import "proxy.px"
 import "rpc.px"
 import "hls.px"
 import "dash.px"
@@ -154,6 +155,18 @@ def main():
                 i += 1
                 if i < len(a):
                     PFD_PROXY = a[i]
+            elif t == "--all-proxy":
+                i += 1
+                if i < len(a):
+                    PFD_PROXY_ALL = a[i]
+            elif t == "--no-proxy":
+                i += 1
+                if i < len(a):
+                    PFD_NO_PROXY = a[i]
+            elif t == "--smart-proxy":
+                i += 1
+                if i < len(a):
+                    PFD_SMART_PROXY = (a[i] != "off")
             elif starts_with(t, "-"):
                 print("warn: 忽略未知选项 " + t)
             else:

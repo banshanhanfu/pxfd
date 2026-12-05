@@ -166,7 +166,7 @@ def pfd_bt_peers(announce, ih, pid, length):
     var o = {}
     o.set("timeout_ms", 8000)
     try:
-        resp = http_request(url, "GET", null, null, o)
+        resp = pfd_http_get2(url, "info")
     catch e:
         print("error: tracker 请求失败: " + str(e))
         return []

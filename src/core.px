@@ -393,7 +393,7 @@ def pfd_http_decompress(body, ce):
 
 # keep-alive + gzip/deflate 的自研整段 GET。连接按 host:port 池化复用；
 # http_request 内置不支持代理也无法复用连接，本函数是将来 HTTP 走代理的基础。
-def pfd_http_get2(url):
+def pfd_http_get2(url, purpose):
     var u = pfd_http_url_parts(url)
     if str(u["scheme"]) != "http":
         var rr0 = http_request(url, "GET", null, PFD_HDRS, PFD_OPTS)
@@ -401,14 +401,20 @@ def pfd_http_get2(url):
     var host = str(u["host"])
     var port = int(u["port"])
     var key = host + ":" + str(port)
+    var via_proxy = pfd_proxy_should_use(host, purpose)
     var fd = -1
     var from_pool = false
-    if PFD_HTTP_POOL.has(key):
+    if not via_proxy and PFD_HTTP_POOL.has(key):
         fd = int(PFD_HTTP_POOL[key])
         PFD_HTTP_POOL.remove(key)
         from_pool = true
     if fd < 0:
-        fd = tcp_connect(host, port)
+        if via_proxy:
+            fd = pfd_proxy_open(host, port)
+        else:
+            fd = tcp_connect(host, port)
+    if fd < 0:
+        return {"ok": false, "status": 0, "body": bytes("")}
     pfd_tcp_set_timeout(fd, 30000)
     var req = "GET " + str(u["path"]) + " HTTP/1.1\r\n"
     req = req + "Host: " + host + "\r\n"
@@ -434,7 +440,7 @@ def pfd_http_get2(url):
     if not okh:
         tcp_close(fd)
         if from_pool:
-            return pfd_http_get2(url)
+            return pfd_http_get2(url, purpose)
         return {"ok": false, "status": 0, "body": bytes("")}
     var sp1 = pfd_find(header, " ")
     var code = 0
@@ -511,7 +517,7 @@ def pfd_http_get2(url):
                     keep = false
                     break
                 body = bytes_concat(body, bytes(cc2))
-    if keep:
+    if keep and not via_proxy:
         PFD_HTTP_POOL.set(key, fd)
     else:
         tcp_close(fd)
@@ -790,7 +796,7 @@ def pfd_cmd_get(url, out_path, dir, conns, min_split, ck_algo, ck_hex):
             exit(1)
         print("saved " + path + " (" + str(file_size(path)) + " bytes, " + str(conns) + " conns)")
     else:
-        var r = pfd_http_get2(url)
+        var r = pfd_http_get2(url, "data")
         var st = int(r["status"])
         if st < 200 or st >= 300:
             print("error: HTTP " + str(st))
