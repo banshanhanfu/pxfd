@@ -4,6 +4,8 @@
 var PFD_UDP_TFD = -1
 var PFD_UDP_RELAY_HOST = ""
 var PFD_UDP_RELAY_PORT = 0
+var PFD_UDP_LAST_PROXY = false
+var PFD_UDP_PROXY_DEAD = false
 
 def pfd_proxy_parse(url):
     var u = str(url)
@@ -259,26 +261,28 @@ def pfd_socks5_udp_assoc():
 
 # 发一条 UDP 数据报：代理开启则封装 SOCKS5 UDP 头发到 relay，否则直发目标
 def pfd_udp_xchg_send(sock, dst_host, dst_port, data):
-    if pfd_udp_proxy_on():
+    PFD_UDP_LAST_PROXY = false
+    if pfd_udp_proxy_on() and not PFD_UDP_PROXY_DEAD:
         var a = pfd_socks5_udp_assoc()
-        if not a["ok"]:
-            return false
-        var hdr = bytes_concat(int_to_bytes(0, 1), int_to_bytes(0, 1))
-        hdr = bytes_concat(hdr, int_to_bytes(0, 1))
-        var hb = bytes(str(dst_host))
-        hdr = bytes_concat(hdr, int_to_bytes(3, 1))
-        hdr = bytes_concat(hdr, int_to_bytes(bytes_len(hb), 1))
-        hdr = bytes_concat(hdr, hb)
-        hdr = bytes_concat(hdr, int_to_bytes(int(dst_port) // 256, 1))
-        hdr = bytes_concat(hdr, int_to_bytes(int(dst_port) % 256, 1))
-        udp_send(sock, str(a["host"]), int(a["port"]), bytes_concat(hdr, bytes(data)))
-        return true
+        if a["ok"]:
+            var hdr = bytes_concat(int_to_bytes(0, 1), int_to_bytes(0, 1))
+            hdr = bytes_concat(hdr, int_to_bytes(0, 1))
+            var hb = bytes(str(dst_host))
+            hdr = bytes_concat(hdr, int_to_bytes(3, 1))
+            hdr = bytes_concat(hdr, int_to_bytes(bytes_len(hb), 1))
+            hdr = bytes_concat(hdr, hb)
+            hdr = bytes_concat(hdr, int_to_bytes(int(dst_port) // 256, 1))
+            hdr = bytes_concat(hdr, int_to_bytes(int(dst_port) % 256, 1))
+            udp_send(sock, str(a["host"]), int(a["port"]), bytes_concat(hdr, bytes(data)))
+            PFD_UDP_LAST_PROXY = true
+            return true
+        PFD_UDP_PROXY_DEAD = true
     udp_send(sock, dst_host, dst_port, data)
     return true
 
 # 收一条 UDP 数据报：代理开启则从 relay 收并剥头，否则直收
 def pfd_udp_xchg_recv(sock, maxlen):
-    if pfd_udp_proxy_on():
+    if PFD_UDP_LAST_PROXY:
         var r = udp_recv(sock, maxlen + 64)
         if r == null:
             return null
@@ -300,3 +304,73 @@ def pfd_udp_xchg_recv(sock, maxlen):
     if r2 == null:
         return null
     return bytes(r2["data"])
+
+
+# 协程安全的 HTTP CONNECT（用 _ex 原语，spawn 里也不会抛）
+def pfd_http_connect_ex(fd, host, port):
+    var hp = str(host) + ":" + str(port)
+    var req = "CONNECT " + hp + " HTTP/1.1\r\nHost: " + hp + "\r\n\r\n"
+    if not pfd_send_all_ex(fd, bytes(req)):
+        return false
+    var buf = ""
+    while true:
+        var rr = pfd_readn_safe(fd, 1)
+        if str(rr["status"]) != "ok":
+            return false
+        var ch = bytes_to_str(bytes(rr["data"]))
+        if ch == "":
+            return false
+        buf = buf + ch
+        var bn = len(buf)
+        if bn >= 4 and buf[bn - 4:bn] == "\r\n\r\n":
+            break
+        if bn > 8000:
+            return false
+    if pfd_find(buf, " 200") >= 0:
+        return true
+    return false
+
+# 协程安全：经代理建到 host:port 的隧道，返回 fd 或 -1
+def pfd_proxy_connect_ex(host, port, tmo):
+    var pc = pfd_proxy_parse(PFD_PROXY_ALL)
+    var o = {}
+    o.set("timeout_ms", tmo)
+    o.set("nodelay", true)
+    var cd = tcp_connect_ex(str(pc["host"]), int(pc["port"]), o)
+    if type(cd) != "dict":
+        return -1
+    if not cd.has("ok"):
+        return -1
+    if not cd["ok"]:
+        return -1
+    var fd = int(cd["fd"])
+    var okc = false
+    if str(pc["scheme"]) == "socks5":
+        okc = pfd_socks5_connect(fd, host, port, str(pc["user"]), str(pc["pass"]))
+    else:
+        okc = pfd_http_connect_ex(fd, host, port)
+    if okc:
+        return fd
+    tcp_close(fd)
+    return -1
+
+# 协程安全拨号：purpose 决定代理/直连；allow_fallback 时按需互相兜底。返回 fd 或 -1。
+def pfd_dial_ex(host, port, purpose, allow_fallback, tmo):
+    var use_proxy = pfd_proxy_should_use(host, purpose)
+    if use_proxy:
+        var dfd = pfd_proxy_connect_ex(host, port, tmo)
+        if dfd >= 0:
+            return dfd
+        if not allow_fallback:
+            return -1
+    var o = {}
+    o.set("timeout_ms", tmo)
+    o.set("nodelay", true)
+    var cd = tcp_connect_ex(str(host), int(port), o)
+    if type(cd) == "dict" and cd.has("ok") and cd["ok"]:
+        return int(cd["fd"])
+    if allow_fallback and (not use_proxy) and PFD_PROXY_ALL != "":
+        var dfd2 = pfd_proxy_connect_ex(host, port, tmo)
+        if dfd2 >= 0:
+            return dfd2
+    return -1

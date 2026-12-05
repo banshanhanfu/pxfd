@@ -362,11 +362,7 @@ def pfd_bt_bucket_worker(peer, ctx, wid):
     var myp = 0
     var exhaust = false
     var fd = -1
-    var co = {}
-    co.set("timeout_ms", 8000)
-    var cd = tcp_connect_ex(str(peer["ip"]), int(peer["port"]), co)
-    if type(cd) == "dict" and cd.has("ok") and cd["ok"]:
-        fd = int(cd["fd"])
+    fd = pfd_dial_ex(str(peer["ip"]), int(peer["port"]), "data", true, 8000)
     if fd < 0:
         print("  [w" + str(wid) + "] connect 失败 " + pname)
         pfd_bt_worker_exit(ctx, peer, widkey, 0, 0, false)

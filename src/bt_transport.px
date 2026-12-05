@@ -561,12 +561,10 @@ def pfd_probe_worker(peers, idxs, state, wid):
         var key = str(p["ip"]) + ":" + str(p["port"])
         var ok = false
         try:
-            var c = {}
-            c.set("timeout_ms", 1500)
-            var r = tcp_connect_ex(str(p["ip"]), int(p["port"]), c)
-            if type(r) == "dict" and r.has("ok") and r["ok"]:
+            var dfd = pfd_dial_ex(str(p["ip"]), int(p["port"]), "info", true, 1500)
+            if dfd >= 0:
                 ok = true
-                tcp_close(int(r["fd"]))
+                tcp_close(dfd)
         catch e:
             ok = false
         if ok:
@@ -632,11 +630,7 @@ def pfd_bt_fetch_metadata(peers, ih, pid, nworkers, budget_ms):
             tried += 1
             var fd = -1
             try:
-                var co = {}
-                co.set("timeout_ms", 2500)
-                var cd = tcp_connect_ex(str(p["ip"]), int(p["port"]), co)
-                if type(cd) == "dict" and cd.has("ok") and cd["ok"]:
-                    fd = int(cd["fd"])
+                fd = pfd_dial_ex(str(p["ip"]), int(p["port"]), "info", true, 2500)
             catch e1:
                 fd = -1
             if fd >= 0:

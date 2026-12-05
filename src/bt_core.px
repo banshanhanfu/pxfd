@@ -327,7 +327,7 @@ def pfd_udp_tracker_announce(url, ih, pid, port, left, event):
     cq = bytes_concat(cq, trans)
     var s1 = true
     try:
-        udp_send(sock, host, p, cq)
+        pfd_udp_xchg_send(sock, host, p, cq)
     catch e1:
         s1 = false
     if not s1:
@@ -336,11 +336,10 @@ def pfd_udp_tracker_announce(url, ih, pid, port, left, event):
     if len(fd_wait(sock, 2500)) == 0:
         udp_close(sock)
         return []
-    var r1 = udp_recv(sock, 1500)
-    if r1 == null:
+    var d1 = pfd_udp_xchg_recv(sock, 1500)
+    if d1 == null:
         udp_close(sock)
         return []
-    var d1 = bytes(r1["data"])
     if bytes_len(d1) < 16:
         udp_close(sock)
         return []
@@ -363,7 +362,7 @@ def pfd_udp_tracker_announce(url, ih, pid, port, left, event):
     aq = bytes_concat(aq, int_to_bytes(int(port), 2))
     var s2 = true
     try:
-        udp_send(sock, host, p, aq)
+        pfd_udp_xchg_send(sock, host, p, aq)
     catch e2:
         s2 = false
     if not s2:
@@ -372,11 +371,10 @@ def pfd_udp_tracker_announce(url, ih, pid, port, left, event):
     if len(fd_wait(sock, 2500)) == 0:
         udp_close(sock)
         return []
-    var r2 = udp_recv(sock, 1500)
+    var d2 = pfd_udp_xchg_recv(sock, 1500)
     udp_close(sock)
-    if r2 == null:
+    if d2 == null:
         return []
-    var d2 = bytes(r2["data"])
     # 校验 announce 响应 action==1（4 字节大端）。action==3 是 tracker 返回的错误响应，
     # 直接丢弃，避免把错误字符串误当 peer 解析（真机实测：部分 tracker 对未知种子回 action=3）。
     var act2 = -1
