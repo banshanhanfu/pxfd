@@ -157,7 +157,7 @@ def pfd_cmd_dash(url, out, dir):
     var acc = bytes("")
     if init != "":
         var iu = pfd_url_resolve(url, replace(init, "$RepresentationID$", repid))
-        var ir = http_request(iu, "GET")
+        var ir = pfd_http_fetch(iu, "data")
         if int(ir["status"]) != 200:
             print("error: init HTTP " + str(ir["status"]))
             exit(1)
@@ -168,7 +168,7 @@ def pfd_cmd_dash(url, out, dir):
         var mt = pfd_dash_num(media, n)
         mt = replace(mt, "$RepresentationID$", repid)
         var su = pfd_url_resolve(url, mt)
-        var sr = http_request(su, "GET")
+        var sr = pfd_http_fetch(su, "data")
         var st = int(sr["status"])
         if st == 404:
             break

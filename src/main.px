@@ -45,6 +45,33 @@ def main():
         elif starts_with(t, "--config="):
             conf = t[9:len(t)]
             i += 1
+        elif t == "--all-proxy":
+            if i + 1 < len(a):
+                PFD_PROXY_ALL = a[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif starts_with(t, "--all-proxy="):
+            PFD_PROXY_ALL = t[12:len(t)]
+            i += 1
+        elif t == "--no-proxy":
+            if i + 1 < len(a):
+                PFD_NO_PROXY = a[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif starts_with(t, "--no-proxy="):
+            PFD_NO_PROXY = t[11:len(t)]
+            i += 1
+        elif t == "--smart-proxy":
+            if i + 1 < len(a):
+                PFD_SMART_PROXY = (a[i + 1] != "off")
+                i += 2
+            else:
+                i += 1
+        elif starts_with(t, "--smart-proxy="):
+            PFD_SMART_PROXY = (t[14:len(t)] != "off")
+            i += 1
         else:
             av.append(t)
             i += 1

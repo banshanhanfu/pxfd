@@ -185,7 +185,7 @@ def pfd_cmd_hls_live(url, out, dir):
     var startms = now_ms()
     var it = 0
     while true:
-        var rr = http_request(media_url, "GET")
+        var rr = pfd_http_fetch(media_url, "info")
         if int(rr["status"]) != 200:
             print("error: 播放列表 HTTP " + str(int(rr["status"])))
             exit(1)
@@ -199,7 +199,7 @@ def pfd_cmd_hls_live(url, out, dir):
         var km = str(k["method"])
         if km == "AES-128":
             var kurl = pfd_url_resolve(media_url, str(k["uri"]))
-            var kr = http_request(kurl, "GET")
+            var kr = pfd_http_fetch(kurl, "info")
             if int(kr["status"]) == 200:
                 keybytes = bytes(kr["body"])
                 usekey = true
@@ -210,7 +210,7 @@ def pfd_cmd_hls_live(url, out, dir):
         while idx < len(segs):
             var absseq = mediaseq + idx
             if absseq >= nextseq:
-                var sr = http_request(segs[idx], "GET")
+                var sr = pfd_http_fetch(segs[idx], "data")
                 var st = int(sr["status"])
                 if st == 200 or st == 206:
                     var b = sr["body"]
@@ -261,7 +261,7 @@ def pfd_cmd_hls(url, out, dir):
             print("error: master 无可用变体")
             exit(1)
         print("variant: " + media_url)
-        var r2 = http_request(media_url, "GET")
+        var r2 = pfd_http_fetch(media_url, "info")
         if int(r2["status"]) != 200:
             print("error: variant HTTP " + str(r2["status"]))
             exit(1)
@@ -273,7 +273,7 @@ def pfd_cmd_hls(url, out, dir):
     var km = str(k["method"])
     if km == "AES-128":
         var kurl = pfd_url_resolve(media_url, str(k["uri"]))
-        var kr = http_request(kurl, "GET")
+        var kr = pfd_http_fetch(kurl, "info")
         if int(kr["status"]) != 200:
             print("error: 取密钥失败 HTTP " + str(kr["status"]))
             exit(1)
@@ -300,7 +300,7 @@ def pfd_cmd_hls(url, out, dir):
     var acc = bytes("")
     var i = 0
     while i < len(segs):
-        var sr = http_request(segs[i], "GET")
+        var sr = pfd_http_fetch(segs[i], "data")
         var st = int(sr["status"])
         if st != 200 and st != 206:
             print("error: 分片 " + str(i) + " HTTP " + str(st))
