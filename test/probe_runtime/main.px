@@ -1,0 +1,53 @@
+# W57 probe：tcp_send 在「主协程」与「spawn 协程」里抛运行时错误时，try/catch 能否接住
+# 手法：先正常 connect 成功，再 tcp_close(fd)，然后对同一个 fd 发数据 —— 必然触发 "net: 发送失败"
+def try_send(fd, tag):
+    var sent = true
+    try:
+        tcp_send(fd, bytes("hello-hello-hello-hello"))
+    catch e:
+        sent = false
+        print("  [" + tag + "] CAUGHT: " + str(e))
+    if sent:
+        print("  [" + tag + "] NO-THROW")
+
+def worker(fd):
+    print("  [coro] start")
+    try_send(fd, "coro1")
+    try_send(fd, "coro2")
+    print("  [coro] end")
+
+def main():
+    var a = args()
+    var mode = "main"
+    if len(a) > 1:
+        mode = str(a[1])
+    print("MODE=" + mode)
+    var fd = -1
+    var okc = false
+    try:
+        var c = {}
+        c.set("timeout_ms", 1500)
+        var r = tcp_connect_ex("127.0.0.1", 13579, c)
+        if type(r) == "dict" and r.has("ok") and r["ok"]:
+            fd = int(r["fd"])
+            okc = true
+    catch e0:
+        print("connect err " + str(e0))
+    print("connected=" + str(okc))
+    if not okc:
+        print("RESULT=NO-CONNECT")
+        return
+    try:
+        tcp_close(fd)
+    catch ec0:
+        print("close err")
+    print("fd 已关闭，接下来对同一 fd 发送")
+    sleep(200)
+    if mode == "main":
+        try_send(fd, "main1")
+        try_send(fd, "main2")
+    else:
+        spawn worker(fd)
+        sleep(3000)
+    print("ALIVE-AFTER")
+    print("RESULT=DONE")

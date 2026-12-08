@@ -1,0 +1,18 @@
+# W57 probe4：spawn 协程里 now_ms() 是否随真实时间推进
+def w():
+    var t0 = now_ms()
+    var i = 0
+    while i < 4:
+        sleep(300)
+        print("  [coro] 第" + str(i) + "次 now-t0=" + str(now_ms() - t0) + "ms")
+        i += 1
+    print("  [coro] end")
+
+def main():
+    var m0 = now_ms()
+    print("main start")
+    spawn w()
+    sleep(1500)
+    print("main 主协程 now-t0=" + str(now_ms() - m0) + "ms")
+    sleep(1000)
+    print("main end")

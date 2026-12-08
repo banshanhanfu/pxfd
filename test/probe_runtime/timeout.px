@@ -1,0 +1,32 @@
+# W57 probe3：tcp_opt({read_timeout_ms}) 对 tcp_recv_ex / tcp_recv 是否生效
+def main():
+    var c = {}
+    c.set("timeout_ms", 2000)
+    var cd = tcp_connect_ex("127.0.0.1", 13579, c)
+    if not (type(cd) == "dict" and cd.has("ok") and cd["ok"]):
+        print("NO-CONN")
+        return
+    var fd = int(cd["fd"])
+    var o = {}
+    o.set("read_timeout_ms", 1000)
+    o.set("nodelay", true)
+    tcp_opt(fd, o)
+    print("已设 read_timeout_ms=1000，对端不会发任何数据")
+    var t0 = now_ms()
+    var r = tcp_recv_ex(fd, 100)
+    var el = now_ms() - t0
+    var to = false
+    if type(r) == "dict" and r.has("timeout"):
+        to = r["timeout"]
+    print("tcp_recv_ex 用时=" + str(el) + "ms timeout=" + str(to))
+    t0 = now_ms()
+    var thrown = false
+    try:
+        var r2 = tcp_recv(fd, 100)
+    catch e:
+        thrown = true
+        print("tcp_recv 抛错: " + str(e) + " 用时=" + str(now_ms() - t0) + "ms")
+    if not thrown:
+        print("tcp_recv 正常返回 用时=" + str(now_ms() - t0) + "ms")
+    tcp_close(fd)
+    print("DONE")

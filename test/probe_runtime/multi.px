@@ -1,0 +1,43 @@
+# W57 probe2：多个 spawn 协程同时触发运行时错误（send 到已关闭 fd），看宿主是否活着
+# 目的：pxfd 并发扫描时出现 core dump 而单协程 probe 只是「已隔离」，需要定位是不是「多协程 + 隔离」的组合问题
+def worker(i):
+    var f = -1
+    try:
+        var c = {}
+        c.set("timeout_ms", 800)
+        var r = tcp_connect_ex("127.0.0.1", 13579, c)
+        if type(r) == "dict" and r.has("ok") and r["ok"]:
+            f = int(r["fd"])
+    catch e:
+        f = -1
+    if f < 0:
+        print("  w" + str(i) + " NO-CONN")
+        return
+    try:
+        tcp_close(f)
+    catch ec:
+        f = -1
+    var t = 0
+    while t < 3:
+        try:
+            tcp_send(f, bytes("boom"))
+        catch e2:
+            print("  w" + str(i) + " caught")
+        t += 1
+    print("  w" + str(i) + " END")
+
+def main():
+    var a = args()
+    var n = 8
+    if len(a) > 1:
+        n = int(a[1])
+    print("SPAWN=" + str(n))
+    var i = 0
+    while i < n:
+        spawn worker(i)
+        i += 1
+    var t0 = now_ms()
+    while now_ms() - t0 < 6000:
+        sleep(200)
+    print("HOST-ALIVE")
+    print("RESULT=DONE")
