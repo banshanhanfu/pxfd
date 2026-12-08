@@ -188,6 +188,8 @@ def pfd_cmd_dash(url, out, dir):
             bn = "dash"
         name = bn + ".mp4"
     name = pfd_sanitize(name)
+    if not pfd_ensure_dir(dir):
+        exit(1)
     var path = pfd_join(dir, name)
     write_bytes(path, acc)
     print("saved " + path + " (" + str(bytes_len(acc)) + " bytes)")

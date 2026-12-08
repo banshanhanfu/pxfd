@@ -198,6 +198,7 @@ def pfd_add_uri(uris, opts):
     if name == "":
         name = pfd_basename_url(str(uris[0]))
     name = pfd_sanitize(name)
+    pfd_ensure_dir(dir)
     var path = pfd_join(dir, name)
     var gid = pfd_gid()
     var job = {"gid": gid, "status": "active", "totalLength": 0, "completedLength": 0,
@@ -523,7 +524,7 @@ def pfd_rpc_one(obj):
     if m == "getVersion":
         var am = pfd_allowed_methods()
         var feat = ["BitTorrent", "Metalink", "HTTPS"]
-        var vinfo = {"version": "0.1.0", "enabledFeatures": feat, "allowedMethods": am}
+        var vinfo = {"version": "0.1.1", "enabledFeatures": feat, "allowedMethods": am}
         return pfd_rpc_ok(id, vinfo)
     if m == "getGlobalStat":
         return pfd_rpc_ok(id, pfd_global_stat())

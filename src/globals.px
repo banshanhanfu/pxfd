@@ -36,11 +36,14 @@ var PFD_BT_SEED = false
 var PFD_BT_SEED_PORT = 6881
 var PFD_BT_SEED_TIME = 0
 var PFD_GLOBAL_OPTS = {}
-PFD_GLOBAL_OPTS.set("dir", ".")
-PFD_GLOBAL_OPTS.set("max-concurrent-downloads", "5")
-PFD_GLOBAL_OPTS.set("max-overall-download-limit", "0")
-PFD_GLOBAL_OPTS.set("max-overall-upload-limit", "0")
-PFD_GLOBAL_OPTS.set("continue", "true")
+# W69：PuXian 的 import 只登记声明、不执行模块顶层语句 ⇒ 这几条默认值写在顶层会被
+# 编译器跳过（PFD_GLOBAL_OPTS 运行时恒为空）。必须包成函数，由 main() 入口显式调用一次。
+def pfd_init_globals():
+    PFD_GLOBAL_OPTS.set("dir", ".")
+    PFD_GLOBAL_OPTS.set("max-concurrent-downloads", "5")
+    PFD_GLOBAL_OPTS.set("max-overall-download-limit", "0")
+    PFD_GLOBAL_OPTS.set("max-overall-upload-limit", "0")
+    PFD_GLOBAL_OPTS.set("continue", "true")
 var PFD_RL_LAST = 0
 var PFD_RL_TOK = 0.0
 var PFD_PROXY = ""

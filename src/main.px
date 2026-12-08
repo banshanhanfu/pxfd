@@ -16,7 +16,7 @@ import "dhtnode.px"
 import "webui.px"
 
 def pfd_usage():
-    print("pxfd 0.1.0 (PuXian Files Download)")
+    print("pxfd 0.1.1 (PuXian Files Download)")
     print("用法: pxfd [-c 配置文件] <子命令> [参数]")
     print("  pxfd get <URL> [-o 文件名] [-d 目录] [-x 连接数] [-k 最小分段] [--checksum algo:hex]")
     print("  pxfd hls <m3u8> [-o 文件名] [-d 目录]    HLS 点播下载")
@@ -30,6 +30,7 @@ def pfd_usage():
     print("配置: key=value（默认 ~/.config/pxfd/pxfd.conf 或 ./pxfd.conf）；env 形如 PXFD_DIR")
 
 def main():
+    pfd_init_globals()
     var a = args()
     var conf = ""
     # 预扫描 -c/--config 并从参数剔除
@@ -83,7 +84,7 @@ def main():
     var sub = a[1]
     var cfg = pfd_load_config_file(pfd_config_path(conf))
     if sub == "version" or sub == "--version" or sub == "-v":
-        print("pxfd 0.1.0 (PuXian Files Download)")
+        print("pxfd 0.1.1 (PuXian Files Download)")
         exit(0)
     if sub == "help" or sub == "--help" or sub == "-h":
         pfd_usage()

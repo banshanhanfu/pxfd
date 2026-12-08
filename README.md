@@ -57,6 +57,7 @@
 - [x] M38 RPC 完整度：JSON-RPC over **WebSocket 收请求**（多请求/多播）、`getPeers/getServers` **真实值**、`shutdown/forceShutdown` **真关**、`addMetalink` **全量(多文件/多源回退/哈希校验)**
 - [x] M39 做种上传限速：`--seed-rate`（字节/秒，或全局 `max-overall-upload-limit`）对 seeding 上传按令牌桶节流（发送前限速）
 - [x] M40 DHT 路由表持久化（dht.dat）：`pxfd dht-node --dht-file` 启动加载路由表 + 维护任务周期落盘；重启恢复
+- [x] M41 修复 0.1.1（详见 PX-011）：①`import` 不执行模块顶层语句 ⇒ 全局默认选项改由 `pfd_init_globals()` 在 `main()` 显式初始化（此前 `PFD_GLOBAL_OPTS` 运行时恒空：RPC `getGlobalOption` 返回 `{}`、AriaNg 无默认值、M30 全局限速实际从未生效）；②`-d/--dir` 目标目录不存在时**自动创建**（get / hls / dash / ftp / metalink / RPC addUri，对齐 aria2；`pfd_dirname`/`pfd_mkdirs` 上移 core.px）
 
 ## 构建与运行
 

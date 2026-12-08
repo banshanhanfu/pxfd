@@ -138,6 +138,48 @@ def pfd_join(dir, name):
         return dir + name
     return dir + "/" + name
 
+def pfd_dirname(path):
+    var s = str(path)
+    var i = len(s) - 1
+    while i >= 0:
+        if s[i] == "/":
+            return s[0:i]
+        i -= 1
+    return "."
+
+def pfd_mkdirs(dirpath):
+    var s = str(dirpath)
+    if s == "" or s == ".":
+        return
+    var parts = split(s, "/")
+    var cur = ""
+    var i = 0
+    if s[0] == "/":
+        cur = "/"
+    while i < len(parts):
+        var p = parts[i]
+        if p != "":
+            if cur == "" or cur == "/":
+                cur = cur + p
+            else:
+                cur = cur + "/" + p
+            if not exists(cur):
+                mkdir(cur)
+        i += 1
+
+# -d/--dir 指定的目录不存在时自动创建（对齐 aria2 行为；不创建则 write_bytes 直接失败）
+def pfd_ensure_dir(dirpath):
+    var s = pfd_trim(str(dirpath))
+    if s == "" or s == ".":
+        return true
+    if exists(s):
+        return true
+    pfd_mkdirs(s)
+    if exists(s):
+        return true
+    print("error: 无法创建目录 " + s)
+    return false
+
 # ---- Range 探测 ----
 def pfd_cr_total(cr):
     var i = pfd_find(cr, "/")
@@ -840,6 +882,8 @@ def pfd_cmd_get(url, out_path, dir, conns, min_split, ck_algo, ck_hex):
     if name == "":
         name = pfd_basename_url(url)
     name = pfd_sanitize(name)
+    if not pfd_ensure_dir(dir):
+        exit(1)
     var path = pfd_join(dir, name)
     print("GET " + url)
     var p = pfd_probe(url)

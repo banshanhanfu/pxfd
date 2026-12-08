@@ -176,6 +176,8 @@ def pfd_cmd_hls_live(url, out, dir):
             bn = "live"
         name = bn + ".ts"
     name = pfd_sanitize(name)
+    if not pfd_ensure_dir(dir):
+        exit(1)
     var path = pfd_join(dir, name)
     var acc = bytes("")
     var nextseq = -1
@@ -296,6 +298,8 @@ def pfd_cmd_hls(url, out, dir):
             bn = "hls"
         name = bn + ".ts"
     name = pfd_sanitize(name)
+    if not pfd_ensure_dir(dir):
+        exit(1)
     var path = pfd_join(dir, name)
     var acc = bytes("")
     var i = 0

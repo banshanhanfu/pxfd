@@ -242,34 +242,7 @@ def pfd_piece_download(fd, pi, thisplen, block):
                     recvd.set(str(mbeg), true)
     return pbuf
 
-def pfd_dirname(path):
-    var s = str(path)
-    var i = len(s) - 1
-    while i >= 0:
-        if s[i] == "/":
-            return s[0:i]
-        i -= 1
-    return "."
-
-def pfd_mkdirs(dirpath):
-    var s = str(dirpath)
-    if s == "" or s == ".":
-        return
-    var parts = split(s, "/")
-    var cur = ""
-    var i = 0
-    if s[0] == "/":
-        cur = "/"
-    while i < len(parts):
-        var p = parts[i]
-        if p != "":
-            if cur == "" or cur == "/":
-                cur = cur + p
-            else:
-                cur = cur + "/" + p
-            if not exists(cur):
-                mkdir(cur)
-        i += 1
+# pfd_dirname / pfd_mkdirs 已上移到 core.px（基础工具层，供 get/hls/dash/ftp 共用）
 
 def pfd_bt_download(fd, t, out, dir):
     var name = out

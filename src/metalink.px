@@ -94,6 +94,7 @@ def pfd_cmd_metalink(mlarg, dir):
         print("error: metalink 无 file")
         exit(1)
     var okc = 0
+    pfd_ensure_dir(dir)
     var fi = 0
     while fi < len(files):
         var info = pfd_metalink_info(files[fi])

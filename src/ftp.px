@@ -108,6 +108,8 @@ def pfd_cmd_ftp(url, out, dir):
     if name == "":
         name = pfd_basename_url(str(u["path"]))
     name = pfd_sanitize(name)
+    if not pfd_ensure_dir(dir):
+        exit(1)
     var path = pfd_join(dir, name)
     write_bytes(path, acc)
     print("saved " + path + " (" + str(bytes_len(acc)) + " bytes)")
